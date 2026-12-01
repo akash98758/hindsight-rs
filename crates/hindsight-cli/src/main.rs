@@ -25,7 +25,7 @@ enum KindArg {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "hindsight",
+    name = "hindsight-rs",
     version,
     about = "Local-first Rust alternative to Hindsight — biomimetic long-term memory for AI agents"
 )]

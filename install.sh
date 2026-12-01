@@ -2,16 +2,16 @@
 set -eu
 
 REPO="${HINDSIGHT_REPO:-akash98758/hindsight-rs}"
-BIN_NAME="hindsight"
+BIN_NAME="hindsight-rs"
 INSTALL_DIR="${HINDSIGHT_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${HINDSIGHT_VERSION:-latest}"
 
 log() {
-    printf '[hindsight-install] %s\n' "$*"
+    printf '[hindsight-rs-install] %s\n' "$*"
 }
 
 err() {
-    printf '[hindsight-install] error: %s\n' "$*" >&2
+    printf '[hindsight-rs-install] error: %s\n' "$*" >&2
     exit 1
 }
 

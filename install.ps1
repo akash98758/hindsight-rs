@@ -1,12 +1,12 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = if ($env:HINDSIGHT_REPO) { $env:HINDSIGHT_REPO } else { "akash98758/hindsight-rs" }
-$BinName = "hindsight.exe"
+$BinName = "hindsight-rs.exe"
 $Version = if ($env:HINDSIGHT_VERSION) { $env:HINDSIGHT_VERSION } else { "latest" }
 $InstallDir = if ($env:HINDSIGHT_INSTALL_DIR) {
     $env:HINDSIGHT_INSTALL_DIR
 } else {
-    Join-Path $env:LOCALAPPDATA "hindsight\bin"
+    Join-Path $env:LOCALAPPDATA "hindsight-rs\bin"
 }
 
 function Get-TargetTriple {
@@ -19,12 +19,12 @@ function Get-TargetTriple {
 }
 
 $target = Get-TargetTriple
-$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hindsight-install-" + [guid]::NewGuid().ToString("N"))
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hindsight-rs-install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
 
 try {
     if ($Version -eq "latest") {
-        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "hindsight-installer" }
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "hindsight-rs-installer" }
         $tag = $release.tag_name
     } else {
         $tag = $Version
@@ -34,12 +34,12 @@ try {
         throw "Could not resolve release tag for $Repo."
     }
 
-    $archive = "hindsight-$target.zip"
+    $archive = "hindsight-rs-$target.zip"
     $baseUrl = "https://github.com/$Repo/releases/download/$tag"
     $archivePath = Join-Path $tmpDir $archive
     $checksumsPath = Join-Path $tmpDir "checksums.txt"
 
-    Write-Host "[hindsight-install] Downloading hindsight $tag ($target)..."
+    Write-Host "[hindsight-rs-install] Downloading hindsight-rs $tag ($target)..."
     Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $archivePath -UseBasicParsing
 
     try {
@@ -51,7 +51,7 @@ try {
             if ($expected -ne $actual) {
                 throw "Checksum mismatch for $archive (expected $expected, got $actual)"
             }
-            Write-Host "[hindsight-install] Verified SHA256 checksum."
+            Write-Host "[hindsight-rs-install] Verified SHA256 checksum."
         }
     } catch {
         if ($_.Exception.Message -like "Checksum mismatch*") {
@@ -77,10 +77,10 @@ try {
         $newPath = (($pathEntries + $InstallDir) -join ";")
         [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
         $env:Path = "$env:Path;$InstallDir"
-        Write-Host "[hindsight-install] Added $InstallDir to your User PATH."
+        Write-Host "[hindsight-rs-install] Added $InstallDir to your User PATH."
     }
 
-    Write-Host "[hindsight-install] Installed to $destExe"
+    Write-Host "[hindsight-rs-install] Installed to $destExe"
     & $destExe --version
 } finally {
     Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue

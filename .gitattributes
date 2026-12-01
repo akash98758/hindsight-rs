@@ -1,0 +1,13 @@
+# Keep POSIX shell installers LF so `curl | sh` and Unix checkouts work.
+*.sh text eol=lf
+
+# PowerShell scripts conventionally use CRLF.
+*.ps1 text eol=crlf
+
+# Source and docs use LF for consistent diffs.
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Cargo.lock text eol=lf

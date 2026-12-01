@@ -9,7 +9,7 @@ categories.workspace = true
 description = "CLI for hindsight-rs: local-first biomimetic long-term memory for AI agents"
 
 [[bin]]
-name = "hindsight"
+name = "hindsight-rs"
 path = "src/main.rs"
 
 [dependencies]
