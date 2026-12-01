@@ -24,14 +24,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
             ext: tar.gz
             bin: hindsight-rs
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            ext: tar.gz
-            bin: hindsight-rs
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            ext: tar.gz
-            bin: hindsight-rs
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: zip
@@ -63,7 +55,7 @@ jobs:
         run: cargo build --release --locked -p hindsight-cli --target ${{ matrix.target }}
 
       - name: Package archive (Unix)
-        if: matrix.ext == 'tar.gz'
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p dist
@@ -71,7 +63,7 @@ jobs:
           tar -czf "hindsight-rs-${{ matrix.target }}.tar.gz" -C dist "${{ matrix.bin }}"
 
       - name: Package archive (Windows)
-        if: matrix.ext == 'zip'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
@@ -84,9 +76,43 @@ jobs:
           name: hindsight-rs-${{ matrix.target }}
           path: hindsight-rs-${{ matrix.target }}.${{ matrix.ext }}
 
+  # Both macOS targets are built on a single runner. Two separate macOS jobs
+  # often sit in the runner queue long enough for GitHub to cancel them.
+  build-macos:
+    name: Build (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+
+      - name: Build and package both macOS architectures
+        shell: bash
+        run: |
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p hindsight-cli --target "$target"
+            cp "target/$target/release/hindsight-rs" "dist/hindsight-rs"
+            tar -czf "hindsight-rs-$target.tar.gz" -C dist hindsight-rs
+          done
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hindsight-rs-macos
+          path: hindsight-rs-*-apple-darwin.tar.gz
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
