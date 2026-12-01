@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hindsight-core",
+    "crates/hindsight-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/akash98758/hindsight-rs"
+keywords = ["ai-agent", "memory", "rag", "sqlite", "knowledge-graph"]
+categories = ["command-line-utilities", "database", "science"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+regex = "1.11"
+rusqlite = { version = "0.32", features = ["bundled", "bundled-full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+ureq = { version = "2.10", features = ["json"] }
+dirs = "5.0"

@@ -1,0 +1,19 @@
+[package]
+name = "hindsight-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core library for hindsight-rs: biomimetic agent memory with TEMPR retrieval, entity graphs, consolidation, and reflection"
+
+[dependencies]
+chrono.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+uuid.workspace = true

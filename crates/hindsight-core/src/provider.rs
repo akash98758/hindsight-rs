@@ -1,0 +1,1055 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{HindsightError, Result};
+use crate::temporal::extract_temporal_window;
+use crate::types::{MemoryBank, MemoryKind, MemoryUnit, MentalModel, ScoredMemory};
+
+/// Embedding model abstraction for semantic vector retrieval.
+pub trait Embedder: Send + Sync {
+    fn dimensions(&self) -> usize;
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+
+    fn embed_one(&self, text: &str) -> Result<Vec<f32>> {
+        let mut out = self.embed(&[text])?;
+        out.pop()
+            .ok_or_else(|| HindsightError::Provider("embedder returned empty batch".into()))
+    }
+}
+
+/// Deterministic, zero-dependency local feature-hashing embedder (384-dim).
+/// Combines signed FNV-1a projections of unigrams, word bigrams, and character n-grams
+/// so lexical, morphological, and phrase overlap map cleanly into cosine space.
+#[derive(Debug, Clone)]
+pub struct LocalHashEmbedder {
+    dims: usize,
+}
+
+impl Default for LocalHashEmbedder {
+    fn default() -> Self {
+        Self { dims: 384 }
+    }
+}
+
+impl LocalHashEmbedder {
+    pub fn new(dims: usize) -> Self {
+        Self { dims: dims.max(32) }
+    }
+
+    fn embed_single(&self, text: &str) -> Vec<f32> {
+        let mut vec = vec![0.0_f32; self.dims];
+        let tokens = tokenize_normalized(text);
+        if tokens.is_empty() {
+            return vec;
+        }
+
+        // Unigrams (weight 1.0)
+        for tok in &tokens {
+            project_feature(&mut vec, tok.as_bytes(), 1.0);
+            // Character trigrams for subword/morphological robustness (weight 0.45)
+            if tok.len() >= 4 {
+                let padded = format!("^{tok}$");
+                let bytes = padded.as_bytes();
+                for win in bytes.windows(3) {
+                    project_feature(&mut vec, win, 0.45);
+                }
+            }
+        }
+
+        // Word bigrams (weight 0.8)
+        for pair in tokens.windows(2) {
+            let bigram = format!("{}_{}", pair[0], pair[1]);
+            project_feature(&mut vec, bigram.as_bytes(), 0.8);
+        }
+
+        l2_normalize(&mut vec);
+        vec
+    }
+}
+
+impl Embedder for LocalHashEmbedder {
+    fn dimensions(&self) -> usize {
+        self.dims
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|t| self.embed_single(t)).collect())
+    }
+}
+
+/// OpenAI-compatible embeddings client (`/v1/embeddings`).
+#[derive(Debug, Clone)]
+pub struct OpenAiEmbedder {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub dims: usize,
+}
+
+impl OpenAiEmbedder {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+        dims: usize,
+    ) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+            model: model.into(),
+            dims,
+        }
+    }
+}
+
+impl Embedder for OpenAiEmbedder {
+    fn dimensions(&self) -> usize {
+        self.dims
+    }
+
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}/embeddings", self.base_url);
+        let body = serde_json::json!({
+            "model": self.model,
+            "input": texts,
+        });
+
+        let resp = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {}", self.api_key))
+            .set("Content-Type", "application/json")
+            .send_json(body)
+            .map_err(|e| HindsightError::Provider(format!("embedding request failed: {e}")))?;
+
+        let parsed: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| HindsightError::Provider(format!("invalid embedding JSON: {e}")))?;
+
+        let data = parsed["data"].as_array().ok_or_else(|| {
+            HindsightError::Provider("missing 'data' in embedding response".into())
+        })?;
+
+        let mut embeddings = Vec::with_capacity(data.len());
+        for item in data {
+            let arr = item["embedding"]
+                .as_array()
+                .ok_or_else(|| HindsightError::Provider("missing embedding vector".into()))?;
+            let mut vec: Vec<f32> = arr
+                .iter()
+                .filter_map(|v| v.as_f64().map(|x| x as f32))
+                .collect();
+            l2_normalize(&mut vec);
+            embeddings.push(vec);
+        }
+        Ok(embeddings)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedEntity {
+    pub name: String,
+    pub entity_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedLinkSpec {
+    pub source: String,
+    pub target: String,
+    pub relation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedFact {
+    pub content: String,
+    pub kind: MemoryKind,
+    pub occurred_start: Option<DateTime<Utc>>,
+    pub occurred_end: Option<DateTime<Utc>>,
+    pub confidence: f32,
+    pub entities: Vec<ExtractedEntity>,
+    pub links: Vec<ExtractedLinkSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsolidatedObservation {
+    pub content: String,
+    pub confidence: f32,
+    pub evidence_ids: Vec<String>,
+    pub entities: Vec<ExtractedEntity>,
+}
+
+/// LLM / reasoning backend for `retain`, `consolidate`, and `reflect`.
+pub trait LlmProvider: Send + Sync {
+    fn name(&self) -> &str;
+
+    fn extract_facts(
+        &self,
+        content: &str,
+        context: Option<&str>,
+        mission: Option<&str>,
+        anchor: DateTime<Utc>,
+        kind_override: Option<MemoryKind>,
+    ) -> Result<Vec<ExtractedFact>>;
+
+    fn consolidate(
+        &self,
+        bank: &MemoryBank,
+        facts: &[MemoryUnit],
+        existing_observations: &[MemoryUnit],
+    ) -> Result<Vec<ConsolidatedObservation>>;
+
+    fn reflect(
+        &self,
+        bank: &MemoryBank,
+        query: &str,
+        mental_models: &[MentalModel],
+        memories: &[ScoredMemory],
+    ) -> Result<String>;
+}
+
+/// Fast, offline deterministic extraction, consolidation, and CARA-aware reflection.
+#[derive(Debug, Default, Clone)]
+pub struct HeuristicLlm;
+
+impl LlmProvider for HeuristicLlm {
+    fn name(&self) -> &str {
+        "local-heuristic"
+    }
+
+    fn extract_facts(
+        &self,
+        content: &str,
+        context: Option<&str>,
+        _mission: Option<&str>,
+        anchor: DateTime<Utc>,
+        kind_override: Option<MemoryKind>,
+    ) -> Result<Vec<ExtractedFact>> {
+        let sentences = split_into_facts(content);
+        let mut out = Vec::with_capacity(sentences.len());
+
+        for sentence in sentences {
+            let trimmed = sentence.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let kind = kind_override.unwrap_or_else(|| classify_memory_kind(trimmed, context));
+            let window = extract_temporal_window(trimmed, anchor);
+            let entities = extract_entities_from_text(trimmed);
+            let links = infer_entity_links(trimmed, &entities);
+
+            out.push(ExtractedFact {
+                content: trimmed.to_string(),
+                kind,
+                occurred_start: window.as_ref().and_then(|w| w.start),
+                occurred_end: window.as_ref().and_then(|w| w.end),
+                confidence: if kind == MemoryKind::Observation {
+                    0.8
+                } else {
+                    0.9
+                },
+                entities,
+                links,
+            });
+        }
+
+        if out.is_empty() && !content.trim().is_empty() {
+            let trimmed = content.trim();
+            let kind = kind_override.unwrap_or_else(|| classify_memory_kind(trimmed, context));
+            let entities = extract_entities_from_text(trimmed);
+            let links = infer_entity_links(trimmed, &entities);
+            out.push(ExtractedFact {
+                content: trimmed.to_string(),
+                kind,
+                occurred_start: None,
+                occurred_end: None,
+                confidence: 0.9,
+                entities,
+                links,
+            });
+        }
+
+        Ok(out)
+    }
+
+    fn consolidate(
+        &self,
+        _bank: &MemoryBank,
+        facts: &[MemoryUnit],
+        existing_observations: &[MemoryUnit],
+    ) -> Result<Vec<ConsolidatedObservation>> {
+        if facts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Cluster unconsolidated facts by their most salient entity / keyword.
+        let mut clusters: HashMap<String, Vec<&MemoryUnit>> = HashMap::new();
+        for fact in facts {
+            let entities = extract_entities_from_text(&fact.content);
+            let key = entities
+                .first()
+                .map(|e| canonicalize(&e.name))
+                .or_else(|| {
+                    tokenize_normalized(&fact.content)
+                        .into_iter()
+                        .find(|t| !is_stopword(t) && t.len() >= 4)
+                })
+                .unwrap_or_else(|| "general".to_string());
+            clusters.entry(key).or_default().push(fact);
+        }
+
+        let existing_norm: HashSet<String> = existing_observations
+            .iter()
+            .map(|o| o.content.to_ascii_lowercase())
+            .collect();
+
+        let mut observations = Vec::new();
+        for (topic, mut group) in clusters {
+            if group.len() < 2 && facts.len() > 2 {
+                // Singletons wait for corroboration unless the whole batch is tiny.
+                continue;
+            }
+            group.sort_by_key(|m| m.mentioned_at);
+
+            let mut exp_count = 0usize;
+            let mut world_count = 0usize;
+            let mut snippets = Vec::new();
+            let mut evidence_ids = Vec::new();
+            let mut merged_entities = BTreeSet::new();
+
+            for m in &group {
+                match m.kind {
+                    MemoryKind::Experience => exp_count += 1,
+                    MemoryKind::World => world_count += 1,
+                    MemoryKind::Observation => {}
+                }
+                evidence_ids.push(m.id.clone());
+                snippets.push(m.content.trim_end_matches('.').to_string());
+                for ent in extract_entities_from_text(&m.content) {
+                    merged_entities.insert((ent.name, ent.entity_type));
+                }
+            }
+
+            let summary = format!(
+                "Consolidated observation on '{topic}' (from {world_count} world facts, {exp_count} experiences): {}.",
+                snippets.join("; ")
+            );
+            if existing_norm.contains(&summary.to_ascii_lowercase()) {
+                continue;
+            }
+
+            let confidence = (0.65 + (group.len() as f32 * 0.08)).min(0.98);
+            observations.push(ConsolidatedObservation {
+                content: summary,
+                confidence,
+                evidence_ids,
+                entities: merged_entities
+                    .into_iter()
+                    .map(|(name, entity_type)| ExtractedEntity { name, entity_type })
+                    .collect(),
+            });
+        }
+
+        Ok(observations)
+    }
+
+    fn reflect(
+        &self,
+        bank: &MemoryBank,
+        query: &str,
+        mental_models: &[MentalModel],
+        memories: &[ScoredMemory],
+    ) -> Result<String> {
+        let mut sections = Vec::new();
+        let disp = bank.disposition;
+
+        // 1. Hierarchical lookup: check Mental Models first.
+        if !mental_models.is_empty() {
+            let mm_lines: Vec<String> = mental_models
+                .iter()
+                .map(|mm| {
+                    let single_line = mm
+                        .content
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("- **{}**: {}", mm.name, single_line)
+                })
+                .collect();
+            sections.push(format!("### Mental Models\n{}", mm_lines.join("\n")));
+        }
+
+        if memories.is_empty() && mental_models.is_empty() {
+            return Ok(format!(
+                "No relevant memories found in bank '{}' for query: \"{}\".",
+                bank.id, query
+            ));
+        }
+
+        // Partition by memory kind and apply CARA disposition weighting.
+        let mut observations = Vec::new();
+        let mut experiences = Vec::new();
+        let mut world_facts = Vec::new();
+
+        for sm in memories {
+            let date_str = sm
+                .memory
+                .occurred_start
+                .unwrap_or(sm.memory.mentioned_at)
+                .format("%Y-%m-%d")
+                .to_string();
+            let short_id = &sm.memory.id[..sm.memory.id.len().min(8)];
+            let line = format!(
+                "- [{} | {} | conf {:.2}] {}",
+                short_id, date_str, sm.memory.confidence, sm.memory.content
+            );
+            match sm.memory.kind {
+                MemoryKind::Observation => observations.push(line),
+                MemoryKind::Experience => experiences.push(line),
+                MemoryKind::World => world_facts.push(line),
+            }
+        }
+
+        // Disposition-guided ordering and framing
+        if disp.empathy >= 4 {
+            if !experiences.is_empty() {
+                sections.push(format!(
+                    "### Relevant Experiences (Prioritized)\n{}",
+                    experiences.join("\n")
+                ));
+            }
+            if !observations.is_empty() {
+                sections.push(format!(
+                    "### Consolidated Observations\n{}",
+                    observations.join("\n")
+                ));
+            }
+            if !world_facts.is_empty() {
+                sections.push(format!(
+                    "### Supporting World Facts\n{}",
+                    world_facts.join("\n")
+                ));
+            }
+        } else {
+            if !observations.is_empty() {
+                sections.push(format!(
+                    "### Consolidated Observations\n{}",
+                    observations.join("\n")
+                ));
+            }
+            if !world_facts.is_empty() {
+                sections.push(format!("### World Facts\n{}", world_facts.join("\n")));
+            }
+            if !experiences.is_empty() {
+                sections.push(format!("### Experiences\n{}", experiences.join("\n")));
+            }
+        }
+
+        let mut notes = Vec::new();
+        if disp.skepticism >= 4 {
+            let uncorroborated = memories
+                .iter()
+                .filter(|m| m.memory.kind != MemoryKind::Observation && m.memory.confidence < 0.92)
+                .count();
+            notes.push(format!(
+                "Skepticism={}/5: verify {} raw un-consolidated memories against primary sources before acting.",
+                disp.skepticism, uncorroborated
+            ));
+        }
+        if disp.literalism >= 4 {
+            notes.push(format!(
+                "Literalism={}/5: statements above are grounded directly in retrieved memory records without extrapolation.",
+                disp.literalism
+            ));
+        }
+        if disp.empathy >= 4 {
+            notes.push(format!(
+                "Empathy={}/5: first-person agent/user experiences were prioritized in synthesis.",
+                disp.empathy
+            ));
+        }
+
+        if !notes.is_empty() {
+            sections.push(format!("### Disposition Notes\n{}", notes.join("\n")));
+        }
+
+        Ok(sections.join("\n\n"))
+    }
+}
+
+/// OpenAI-compatible chat completions backend for LLM-powered `retain`, `consolidate`, and `reflect`.
+#[derive(Debug, Clone)]
+pub struct OpenAiLlm {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl OpenAiLlm {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+            model: model.into(),
+        }
+    }
+
+    fn chat(&self, system: &str, user: &str, json_mode: bool) -> Result<String> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "temperature": 0.1,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ]
+        });
+        if json_mode {
+            body["response_format"] = serde_json::json!({"type": "json_object"});
+        }
+
+        let resp = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {}", self.api_key))
+            .set("Content-Type", "application/json")
+            .send_json(body)
+            .map_err(|e| HindsightError::Provider(format!("chat request failed: {e}")))?;
+
+        let parsed: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| HindsightError::Provider(format!("invalid chat JSON: {e}")))?;
+
+        parsed["choices"][0]["message"]["content"]
+            .as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                HindsightError::Provider("missing message content in LLM response".into())
+            })
+    }
+}
+
+impl LlmProvider for OpenAiLlm {
+    fn name(&self) -> &str {
+        "openai-compatible"
+    }
+
+    fn extract_facts(
+        &self,
+        content: &str,
+        context: Option<&str>,
+        mission: Option<&str>,
+        anchor: DateTime<Utc>,
+        kind_override: Option<MemoryKind>,
+    ) -> Result<Vec<ExtractedFact>> {
+        #[derive(Deserialize)]
+        struct LlmFactsPayload {
+            facts: Vec<LlmFactItem>,
+        }
+        #[derive(Deserialize)]
+        struct LlmFactItem {
+            content: String,
+            kind: String,
+            confidence: Option<f32>,
+            entities: Option<Vec<ExtractedEntity>>,
+            links: Option<Vec<ExtractedLinkSpec>>,
+        }
+
+        let system = "You are Hindsight's memory extraction engine. Decompose the input into atomic, self-contained facts. Classify each fact as 'world' (objective fact) or 'experience' (first-person event/action/preference). Extract named entities and links. Return JSON: {\"facts\": [{\"content\": str, \"kind\": \"world\"|\"experience\", \"confidence\": 0.9, \"entities\": [{\"name\": str, \"entity_type\": str}], \"links\": [{\"source\": str, \"target\": str, \"relation\": str}]}]}.";
+        let user = format!(
+            "Anchor UTC: {}\nBank mission: {}\nContext: {}\nInput:\n{}",
+            anchor.to_rfc3339(),
+            mission.unwrap_or("general memory"),
+            context.unwrap_or("none"),
+            content
+        );
+
+        let raw = self.chat(system, &user, true)?;
+        let parsed: LlmFactsPayload = serde_json::from_str(&raw).map_err(|e| {
+            HindsightError::Provider(format!("failed to parse extracted facts JSON: {e}"))
+        })?;
+
+        let mut out = Vec::with_capacity(parsed.facts.len());
+        for item in parsed.facts {
+            let kind = kind_override
+                .unwrap_or_else(|| item.kind.parse::<MemoryKind>().unwrap_or(MemoryKind::World));
+            let window = extract_temporal_window(&item.content, anchor);
+            out.push(ExtractedFact {
+                content: item.content,
+                kind,
+                occurred_start: window.as_ref().and_then(|w| w.start),
+                occurred_end: window.as_ref().and_then(|w| w.end),
+                confidence: item.confidence.unwrap_or(0.9).clamp(0.0, 1.0),
+                entities: item.entities.unwrap_or_default(),
+                links: item.links.unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn consolidate(
+        &self,
+        bank: &MemoryBank,
+        facts: &[MemoryUnit],
+        existing_observations: &[MemoryUnit],
+    ) -> Result<Vec<ConsolidatedObservation>> {
+        if facts.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[derive(Deserialize)]
+        struct Payload {
+            observations: Vec<ConsolidatedObservation>,
+        }
+
+        let system = "You are Hindsight's memory consolidation engine. Synthesize related raw world facts and experiences into concise, evidence-backed observations. Return JSON: {\"observations\": [{\"content\": str, \"confidence\": 0.85, \"evidence_ids\": [str], \"entities\": [{\"name\": str, \"entity_type\": str}]}]}.";
+        let facts_json = serde_json::to_string(
+            &facts
+                .iter()
+                .map(|f| serde_json::json!({"id": f.id, "kind": f.kind, "content": f.content, "mentioned_at": f.mentioned_at}))
+                .collect::<Vec<_>>(),
+        )?;
+        let obs_json = serde_json::to_string(
+            &existing_observations
+                .iter()
+                .map(|o| serde_json::json!({"id": o.id, "content": o.content}))
+                .collect::<Vec<_>>(),
+        )?;
+        let user = format!(
+            "Bank mission: {}\nExisting observations: {}\nNew facts to consolidate: {}",
+            bank.mission, obs_json, facts_json
+        );
+
+        let raw = self.chat(system, &user, true)?;
+        let parsed: Payload = serde_json::from_str(&raw).map_err(|e| {
+            HindsightError::Provider(format!("failed to parse consolidation JSON: {e}"))
+        })?;
+        Ok(parsed.observations)
+    }
+
+    fn reflect(
+        &self,
+        bank: &MemoryBank,
+        query: &str,
+        mental_models: &[MentalModel],
+        memories: &[ScoredMemory],
+    ) -> Result<String> {
+        let system = format!(
+            "You are Hindsight's reflection engine for bank '{}'. Mission: {}. Disposition (1-5): skepticism={}, literalism={}, empathy={}. Synthesize an accurate, well-cited answer using [memory_id] citations. Prefer mental models and consolidated observations when sufficient; note contradictions if skepticism is high.",
+            bank.id,
+            bank.mission,
+            bank.disposition.skepticism,
+            bank.disposition.literalism,
+            bank.disposition.empathy
+        );
+        let mm_text: Vec<String> = mental_models
+            .iter()
+            .map(|m| format!("[MentalModel: {}] {}", m.name, m.content))
+            .collect();
+        let mem_text: Vec<String> = memories
+            .iter()
+            .map(|m| {
+                format!(
+                    "[{} | {} | {} | conf={:.2}] {}",
+                    &m.memory.id[..m.memory.id.len().min(8)],
+                    m.memory.kind,
+                    m.memory
+                        .occurred_start
+                        .unwrap_or(m.memory.mentioned_at)
+                        .format("%Y-%m-%d"),
+                    m.memory.confidence,
+                    m.memory.content
+                )
+            })
+            .collect();
+
+        let user = format!(
+            "Query: {}\n\nMental Models:\n{}\n\nRetrieved Memories:\n{}",
+            query,
+            if mm_text.is_empty() {
+                "None".into()
+            } else {
+                mm_text.join("\n")
+            },
+            if mem_text.is_empty() {
+                "None".into()
+            } else {
+                mem_text.join("\n")
+            }
+        );
+
+        self.chat(&system, &user, false)
+    }
+}
+
+/// Normalizes an entity name for canonical graph matching.
+pub fn canonicalize(name: &str) -> String {
+    name.trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Extracts candidate named entities and technical identifiers from free text.
+pub fn extract_entities_from_text(text: &str) -> Vec<ExtractedEntity> {
+    let mut seen = HashSet::new();
+    let mut entities = Vec::new();
+
+    let mut push_entity = |name: String, entity_type: &str| {
+        let clean = name
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
+            .to_string();
+        if clean.len() < 2 {
+            return;
+        }
+        let canon = canonicalize(&clean);
+        if canon.is_empty() || is_stopword(&canon) {
+            return;
+        }
+        if seen.insert(canon) {
+            entities.push(ExtractedEntity {
+                name: clean,
+                entity_type: entity_type.to_string(),
+            });
+        }
+    };
+
+    // 1. Capitalized multi-word phrases or proper nouns (e.g., "PostgreSQL", "Vectorize Hindsight", "Alice")
+    if let Ok(cap_re) = Regex::new(r"\b([A-Z][a-zA-Z0-9_-]*(?:\s+[A-Z][a-zA-Z0-9_-]*)*)\b") {
+        for cap in cap_re.captures_iter(text) {
+            let mut words: Vec<&str> = cap[1].split_whitespace().collect();
+            while let Some(first) = words.first() {
+                if is_sentence_starter_stopword(&first.to_ascii_lowercase()) {
+                    words.remove(0);
+                } else {
+                    break;
+                }
+            }
+            if words.is_empty() {
+                continue;
+            }
+            let phrase = words.join(" ");
+            let etype = if phrase
+                .chars()
+                .all(|c| c.is_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                "acronym"
+            } else {
+                "entity"
+            };
+            push_entity(phrase, etype);
+        }
+    }
+
+    // 2. Technical snake_case / kebab-case / dotted identifiers (e.g., `pgvector`, `memory_bank`, `cargo-test`)
+    if let Ok(tech_re) = Regex::new(r"\b([a-zA-Z][a-zA-Z0-9]*(?:[_-][a-zA-Z0-9]+)+)\b") {
+        for cap in tech_re.captures_iter(text) {
+            push_entity(cap[1].to_string(), "identifier");
+        }
+    }
+
+    // 3. @mentions
+    if let Ok(mention_re) = Regex::new(r"@([a-zA-Z0-9_.-]+)") {
+        for cap in mention_re.captures_iter(text) {
+            push_entity(cap[1].to_string(), "person");
+        }
+    }
+
+    entities
+}
+
+fn infer_entity_links(text: &str, entities: &[ExtractedEntity]) -> Vec<ExtractedLinkSpec> {
+    if entities.len() < 2 {
+        return Vec::new();
+    }
+    let lower = text.to_ascii_lowercase();
+    let relation = [
+        ("uses", "uses"),
+        ("using", "uses"),
+        ("migrated", "migrated_to"),
+        ("replaced", "replaced"),
+        ("fixed", "fixed"),
+        ("caused", "caused"),
+        ("depends on", "depends_on"),
+        ("requires", "requires"),
+        ("prefers", "prefers"),
+        ("built", "built"),
+        ("deployed", "deployed"),
+        ("integrates", "integrates_with"),
+    ]
+    .iter()
+    .find(|(kw, _)| lower.contains(kw))
+    .map(|(_, rel)| *rel)
+    .unwrap_or("co_occurs_with");
+
+    let mut links = Vec::new();
+    let anchor = &entities[0].name;
+    for other in &entities[1..] {
+        links.push(ExtractedLinkSpec {
+            source: anchor.clone(),
+            target: other.name.clone(),
+            relation: relation.to_string(),
+        });
+    }
+    links
+}
+
+fn classify_memory_kind(text: &str, context: Option<&str>) -> MemoryKind {
+    let lower = format!(
+        " {} {} ",
+        text.to_ascii_lowercase(),
+        context.unwrap_or("").to_ascii_lowercase()
+    );
+    let exp_cues = [
+        " i ",
+        " i'm ",
+        " i've ",
+        " i'd ",
+        " my ",
+        " we ",
+        " we've ",
+        " our ",
+        " tried ",
+        " noticed ",
+        " encountered ",
+        " learned ",
+        " fixed ",
+        " deployed ",
+        " ran ",
+        " crashed ",
+        " preferred ",
+        " prefer ",
+    ];
+    if exp_cues.iter().any(|cue| lower.contains(cue)) {
+        MemoryKind::Experience
+    } else {
+        MemoryKind::World
+    }
+}
+
+fn split_into_facts(content: &str) -> Vec<String> {
+    let mut facts = Vec::new();
+    for line in content.lines() {
+        let trimmed_line = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        // Split sentences on `. `, `! `, `? ` when not inside obvious abbreviations/numbers
+        let mut current = String::new();
+        let chars: Vec<char> = trimmed_line.chars().collect();
+        for i in 0..chars.len() {
+            current.push(chars[i]);
+            let is_end_punct = matches!(chars[i], '.' | '!' | '?');
+            let next_is_space = chars.get(i + 1).is_some_and(|c| c.is_whitespace());
+            let prev_is_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_is_digit = chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+            if is_end_punct && next_is_space && !(chars[i] == '.' && prev_is_digit && next_is_digit)
+            {
+                let s = current.trim().to_string();
+                if !s.is_empty() {
+                    facts.push(s);
+                }
+                current.clear();
+            }
+        }
+        let rem = current.trim().to_string();
+        if !rem.is_empty() {
+            facts.push(rem);
+        }
+    }
+    facts
+}
+
+pub fn tokenize_normalized(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|s| {
+            s.trim_matches(|c: char| c == '_' || c == '-')
+                .to_ascii_lowercase()
+        })
+        .filter(|s| s.len() >= 2)
+        .collect()
+}
+
+fn project_feature(vec: &mut [f32], bytes: &[u8], weight: f32) {
+    let h1 = fnv1a_64(bytes);
+    let h2 = fnv1a_64_salted(bytes, 0x9E37_79B9_7F4A_7C15);
+    let idx = (h1 as usize) % vec.len();
+    let sign = if (h2 & 1) == 0 { 1.0 } else { -1.0 };
+    vec[idx] += sign * weight;
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn fnv1a_64_salted(bytes: &[u8], seed: u64) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn l2_normalize(vec: &mut [f32]) {
+    let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-12 {
+        for x in vec.iter_mut() {
+            *x /= norm;
+        }
+    }
+}
+
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+fn is_sentence_starter_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "when"
+            | "where"
+            | "why"
+            | "what"
+            | "which"
+            | "who"
+            | "how"
+            | "after"
+            | "before"
+            | "during"
+            | "while"
+            | "if"
+            | "in"
+            | "on"
+            | "at"
+            | "for"
+            | "to"
+            | "from"
+            | "with"
+            | "by"
+            | "as"
+            | "however"
+            | "also"
+            | "note"
+            | "we"
+            | "i"
+            | "it"
+            | "they"
+            | "he"
+            | "she"
+            | "you"
+            | "there"
+            | "here"
+            | "today"
+            | "yesterday"
+            | "last"
+    )
+}
+
+fn is_stopword(w: &str) -> bool {
+    is_sentence_starter_stopword(w)
+        || matches!(
+            w,
+            "is" | "are"
+                | "was"
+                | "were"
+                | "be"
+                | "been"
+                | "have"
+                | "has"
+                | "had"
+                | "do"
+                | "does"
+                | "did"
+                | "and"
+                | "or"
+                | "but"
+                | "not"
+                | "of"
+                | "into"
+                | "about"
+                | "over"
+                | "under"
+                | "using"
+                | "used"
+                | "tried"
+                | "made"
+                | "make"
+                | "went"
+                | "said"
+                | "found"
+                | "know"
+                | "want"
+                | "need"
+                | "work"
+                | "worked"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_embedder_ranks_similar_texts_higher() {
+        let emb = LocalHashEmbedder::default();
+        let vecs = emb
+            .embed(&[
+                "PostgreSQL connection pool deadlock during migration",
+                "Database migration hit a PostgreSQL pool deadlock",
+                "Sunny beach vacation in Hawaii with surfboards",
+            ])
+            .unwrap();
+
+        let sim_related = cosine_similarity(&vecs[0], &vecs[1]);
+        let sim_unrelated = cosine_similarity(&vecs[0], &vecs[2]);
+        assert!(sim_related > sim_unrelated + 0.25);
+    }
+
+    #[test]
+    fn heuristic_extracts_world_vs_experience_and_entities() {
+        let llm = HeuristicLlm;
+        let facts = llm
+            .extract_facts(
+                "PostgreSQL uses MVCC for concurrency. I tried running alembic_migration yesterday and hit a deadlock.",
+                None,
+                None,
+                Utc::now(),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0].kind, MemoryKind::World);
+        assert_eq!(facts[1].kind, MemoryKind::Experience);
+        assert!(facts[0].entities.iter().any(|e| e.name == "PostgreSQL"));
+        assert!(
+            facts[1]
+                .entities
+                .iter()
+                .any(|e| e.name == "alembic_migration")
+        );
+    }
+}

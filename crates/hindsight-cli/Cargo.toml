@@ -1,0 +1,21 @@
+[package]
+name = "hindsight-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CLI for hindsight-rs: local-first biomimetic long-term memory for AI agents"
+
+[[bin]]
+name = "hindsight"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+dirs.workspace = true
+hindsight-core = { path = "../hindsight-core" }
+serde.workspace = true
+serde_json.workspace = true
