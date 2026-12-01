@@ -10,6 +10,8 @@
 
 pub mod engine;
 pub mod error;
+pub mod http;
+pub mod mcp;
 pub mod provider;
 pub mod retrieval;
 pub mod store;

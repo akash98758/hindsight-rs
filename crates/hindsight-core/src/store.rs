@@ -168,6 +168,7 @@ impl SqliteStore {
                 name TEXT NOT NULL,
                 source_query TEXT NOT NULL,
                 content TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'summary',
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 last_refreshed_at TEXT NOT NULL,
                 created_at TEXT NOT NULL,
@@ -175,6 +176,33 @@ impl SqliteStore {
             );
             "#,
         )?;
+        self.ensure_column(
+            "mental_models",
+            "kind",
+            "kind TEXT NOT NULL DEFAULT 'summary'",
+        )?;
+        Ok(())
+    }
+
+    /// Adds a column to an existing table when an older schema is detected.
+    fn ensure_column(&self, table: &str, column: &str, ddl: &str) -> Result<()> {
+        let exists = {
+            let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(1)?;
+                if name == column {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !exists {
+            self.conn
+                .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl}"))?;
+        }
         Ok(())
     }
 
@@ -574,6 +602,58 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Refines an existing consolidated observation in place: unions evidence ids and
+    /// source quotes, raises confidence, and refreshes the proof count instead of
+    /// inserting a duplicate observation.
+    pub fn refine_observation(
+        &self,
+        id: &str,
+        add_evidence: &[String],
+        add_quotes: &[String],
+        new_confidence: f32,
+    ) -> Result<()> {
+        let mem = self.get_memory(id)?;
+        let mut evidence = mem.evidence_ids.clone();
+        for e in add_evidence {
+            if !evidence.contains(e) {
+                evidence.push(e.clone());
+            }
+        }
+
+        let mut metadata = mem.metadata.clone();
+        let mut quotes: Vec<String> = metadata
+            .get("evidence_quotes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        for q in add_quotes {
+            if !quotes.contains(q) {
+                quotes.push(q.clone());
+            }
+        }
+
+        metadata.insert("proof_count".to_string(), serde_json::json!(evidence.len()));
+        metadata.insert(
+            "evidence_quotes".to_string(),
+            serde_json::to_value(&quotes)?,
+        );
+        metadata.insert(
+            "last_refined_at".to_string(),
+            serde_json::json!(Utc::now().to_rfc3339()),
+        );
+
+        let confidence = mem.confidence.max(new_confidence).min(0.99);
+        self.conn.execute(
+            "UPDATE memories SET evidence_ids_json = ?1, metadata_json = ?2, confidence = ?3 WHERE id = ?4",
+            params![
+                serde_json::to_string(&evidence)?,
+                serde_json::to_string(&metadata)?,
+                confidence,
+                id,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn list_entities(&self, bank_id: &str, limit: usize) -> Result<Vec<Entity>> {
         let mut stmt = self.conn.prepare(
             r#"
@@ -955,11 +1035,12 @@ impl SqliteStore {
         let tags_json = serde_json::to_string(&model.tags)?;
         self.conn.execute(
             r#"
-            INSERT INTO mental_models (id, bank_id, name, source_query, content, tags_json, last_refreshed_at, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT INTO mental_models (id, bank_id, name, source_query, content, kind, tags_json, last_refreshed_at, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(bank_id, name) DO UPDATE SET
                 source_query = excluded.source_query,
                 content = excluded.content,
+                kind = excluded.kind,
                 tags_json = excluded.tags_json,
                 last_refreshed_at = excluded.last_refreshed_at
             "#,
@@ -969,6 +1050,7 @@ impl SqliteStore {
                 model.name,
                 model.source_query,
                 model.content,
+                model.kind,
                 tags_json,
                 model.last_refreshed_at.to_rfc3339(),
                 model.created_at.to_rfc3339(),
@@ -981,7 +1063,7 @@ impl SqliteStore {
         let row = self
             .conn
             .query_row(
-                "SELECT id, bank_id, name, source_query, content, tags_json, last_refreshed_at, created_at FROM mental_models WHERE bank_id = ?1 AND name = ?2",
+                "SELECT id, bank_id, name, source_query, content, kind, tags_json, last_refreshed_at, created_at FROM mental_models WHERE bank_id = ?1 AND name = ?2",
                 params![bank_id, name],
                 |r| {
                     Ok((
@@ -993,13 +1075,23 @@ impl SqliteStore {
                         r.get::<_, String>(5)?,
                         r.get::<_, String>(6)?,
                         r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
                     ))
                 },
             )
             .optional()?;
 
-        let Some((id, bank_id, name, source_query, content, tags_json, refreshed_s, created_s)) =
-            row
+        let Some((
+            id,
+            bank_id,
+            name,
+            source_query,
+            content,
+            kind,
+            tags_json,
+            refreshed_s,
+            created_s,
+        )) = row
         else {
             return Err(HindsightError::NotFound(format!(
                 "mental model '{name}' in bank '{bank_id}'"
@@ -1012,6 +1104,7 @@ impl SqliteStore {
             name,
             source_query,
             content,
+            kind,
             tags: serde_json::from_str(&tags_json)?,
             last_refreshed_at: parse_dt(&refreshed_s)?,
             created_at: parse_dt(&created_s)?,
@@ -1020,7 +1113,7 @@ impl SqliteStore {
 
     pub fn list_mental_models(&self, bank_id: &str) -> Result<Vec<MentalModel>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, bank_id, name, source_query, content, tags_json, last_refreshed_at, created_at FROM mental_models WHERE bank_id = ?1 ORDER BY last_refreshed_at DESC",
+            "SELECT id, bank_id, name, source_query, content, kind, tags_json, last_refreshed_at, created_at FROM mental_models WHERE bank_id = ?1 ORDER BY last_refreshed_at DESC",
         )?;
         let rows = stmt.query_map(params![bank_id], |r| {
             Ok((
@@ -1032,12 +1125,13 @@ impl SqliteStore {
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, bank_id, name, source_query, content, tags_json, refreshed_s, created_s) =
+            let (id, bank_id, name, source_query, content, kind, tags_json, refreshed_s, created_s) =
                 row?;
             out.push(MentalModel {
                 id,
@@ -1045,6 +1139,7 @@ impl SqliteStore {
                 name,
                 source_query,
                 content,
+                kind,
                 tags: serde_json::from_str(&tags_json)?,
                 last_refreshed_at: parse_dt(&refreshed_s)?,
                 created_at: parse_dt(&created_s)?,

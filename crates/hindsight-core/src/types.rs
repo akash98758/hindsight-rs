@@ -113,6 +113,31 @@ pub struct MemoryUnit {
     pub created_at: DateTime<Utc>,
 }
 
+impl MemoryUnit {
+    /// Number of supporting facts behind a consolidated observation.
+    /// Falls back to the evidence-id count when no explicit proof count is stored.
+    pub fn proof_count(&self) -> usize {
+        self.metadata
+            .get("proof_count")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(self.evidence_ids.len())
+    }
+
+    /// Exact source snippets that back a consolidated observation.
+    pub fn evidence_quotes(&self) -> Vec<String> {
+        self.metadata
+            .get("evidence_quotes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// A named entity node in a bank's knowledge graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
@@ -154,9 +179,16 @@ pub struct MentalModel {
     pub name: String,
     pub source_query: String,
     pub content: String,
+    /// `summary` (default), `decision`, or `directive`.
+    #[serde(default = "default_model_kind")]
+    pub kind: String,
     pub tags: Vec<String>,
     pub last_refreshed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+}
+
+fn default_model_kind() -> String {
+    "summary".to_string()
 }
 
 /// Input payload for `retain`.
@@ -340,6 +372,12 @@ pub struct Citation {
     pub kind: MemoryKind,
     pub content: String,
     pub occurred_at: DateTime<Utc>,
+    /// Number of supporting facts for consolidated observations.
+    #[serde(default)]
+    pub proof_count: usize,
+    /// Exact source snippets backing a consolidated observation.
+    #[serde(default)]
+    pub evidence_quotes: Vec<String>,
 }
 
 /// Output of `reflect`.

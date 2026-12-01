@@ -2,9 +2,9 @@
 
 A side-by-side comparison of [Vectorize Hindsight](https://github.com/vectorize-io/hindsight) and this project.
 
-> Snapshot: 2026-12-01. Official Hindsight **v1.3.0** (Python API server + Rust CLI client); hindsight-rs **v0.1.1** (Rust engine + Rust CLI).
+> Snapshot: 2026-12-01. Official Hindsight **v1.3.0** (Python API server + Rust CLI client); hindsight-rs **v0.2.0** (Rust engine + Rust CLI + embedded REST/MCP).
 >
-> Important: the official project already ships a Rust CLI, but it is a thin HTTP client (`reqwest`) for the Python server. hindsight-rs is a Rust *memory engine* with no server. This repo installs the binary as **`hindsight-rs`** so both can coexist on `PATH`.
+> Important: the official project already ships a Rust CLI, but it is a thin HTTP client (`reqwest`) for the Python server. hindsight-rs is a Rust *memory engine*; its REST and MCP servers are optional in-process interfaces over the same SQLite file. This repo installs the binary as **`hindsight-rs`** so both can coexist on `PATH`.
 
 ## TL;DR
 
@@ -14,22 +14,22 @@ A side-by-side comparison of [Vectorize Hindsight](https://github.com/vectorize-
 | Core language | Python (API/worker) | Rust 2024 |
 | Deployment | Server + worker + Postgres + UI | One binary + one SQLite file |
 | Retrieval quality | SOTA models (embeddings + cross-encoder + LLM extraction) | Heuristic offline by default; OpenAI-compatible opt-in |
-| Ecosystem | REST, MCP, SDKs (Python/Node/Go), Helm, Cloud | CLI + Rust library |
+| Ecosystem | REST, MCP, SDKs (Python/Node/Go), Helm, Cloud | CLI + Rust library + embedded REST/MCP |
 | Best for | Multi-tenant services, teams, production | Single-process agents, CLIs, edge/offline, hacking |
 
 ## At a glance
 
 | Dimension | Official Hindsight | hindsight-rs |
 |---|---|---|
-| Version | 1.3.0 | 0.1.1 |
+| Version | 1.3.0 | 0.2.0 |
 | Stars / forks | ~64.4k / ~7.4k | new repo |
 | License | MIT | MIT |
 | Language mix | Python + TypeScript + Rust CLI | Rust only |
-| Repo shape | Monorepo (api, cli, clients, control-plane, integrations, helm, docs) | 2 crates, ~3.9k LOC |
+| Repo shape | Monorepo (api, cli, clients, control-plane, integrations, helm, docs) | 2 crates, ~6.2k LOC |
 | Runtime requirement | Python >= 3.11, or Docker/Kubernetes | none |
 | Storage | PostgreSQL + pgvector (or embedded `pg0`) | SQLite (WAL) + FTS5 |
 | Distribution | pip, Docker, Helm, `curl get-cli` | `curl \| sh`, `irm \| iex`, `cargo install` |
-| Binary | thin client to a server | self-contained engine |
+| Binary | thin client to a server | self-contained engine + optional embedded servers |
 | Offline with zero API keys | partial (LLM-centric) | yes (hash embeddings + heuristics) |
 
 ## Feature parity
@@ -45,13 +45,13 @@ A side-by-side comparison of [Vectorize Hindsight](https://github.com/vectorize-
 | Reranking | cross-encoder model | cross-feature heuristic rerank |
 | Dense embeddings | purpose-built embedding models | 384-d feature hashing offline, or OpenAI |
 | Multi-hop entity graph | yes | yes (spreading activation) |
-| Consolidation into observations | background worker, evidence quotes + proof counts, refine-not-replace | explicit `consolidate`, heuristic merge |
-| Mental models | yes, plus **Pages**, background rewrite | yes (create / refresh / list / show / delete) |
-| Decision models | yes | no |
+| Consolidation into observations | background worker, evidence quotes + proof counts, refine-not-replace | explicit/polled `consolidate`, heuristic refine-not-replace with evidence quotes + proof counts |
+| Mental models | yes, plus **Pages**, background rewrite | yes (summary / decision / directive kinds) |
+| Decision models | yes | yes (mental model kind `decision`) |
 | Reflect with citations | yes | yes |
-| REST API / HTTP server | yes | no |
-| MCP server | yes | no |
-| SDKs (Python / Node / Go / REST) | yes | no (CLI + Rust lib) |
+| REST API / HTTP server | yes | yes (embedded `serve`, core routes) |
+| MCP server | yes | yes (embedded `mcp`, stdio JSON-RPC) |
+| SDKs (Python / Node / Go / REST) | yes | no (CLI + Rust lib + REST/MCP) |
 | Control-plane UI / multi-tenant / auth | yes | no |
 | Docker / Helm / managed cloud | yes | no |
 | Published benchmarks (LongMemEval) | yes | no |
@@ -83,7 +83,7 @@ So expect **lower recall quality out of the box**, and parity-ish behavior only 
 |---|---|---|
 | Banks | yes, multi-tenant | yes, isolated by `bank_id` |
 | Memory kinds | world / experience / observation / mental model | same, plus `entity` graph tables |
-| Graph storage | normalized entities + links (+ temporal/causal edges) | `entities`, `memory_entities`, `entity_links` |
+| Graph storage | normalized entities + links (+ temporal/causal edges) | `entities`, `memory_entities`, `entity_links` (+ heuristic causal/temporal relation cues) |
 | Vectors | pgvector indexes | packed `f32` blobs scanned in-process |
 | Portability | DB-level, plus APIs | `export` / `import` as JSON per bank |
 | Migrations | managed by server | embedded schema bootstrap |
@@ -92,9 +92,9 @@ So expect **lower recall quality out of the box**, and parity-ish behavior only 
 
 | | Official | hindsight-rs |
 |---|---|---|
-| Processes | API server, background worker | none |
-| Background consolidation | yes | no — `consolidate` is an explicit command |
-| Background model refresh | yes | no — `model refresh` is explicit |
+| Processes | API server, background worker | optional `serve` / `mcp`; otherwise none |
+| Background consolidation | yes | polling via `consolidate --watch` or `retain --auto-consolidate` |
+| Background model refresh | yes | no - `model refresh` is explicit |
 | Scaling | horizontal behind Postgres | single writer, file-locked SQLite |
 | Backup | pg_dump / managed | copy the `.db` file, or `export` |
 | Observability | metrics, dashboards, control plane | `stats` command, JSON output |
@@ -123,28 +123,28 @@ Choose **official Hindsight** when you need:
 
 Choose **hindsight-rs** when you need:
 
-- A single binary with no Python, no server, no Docker.
+- A single binary with no Python, no Docker, and no external server required.
 - Offline operation with zero API keys.
-- Embeddable memory inside a Rust agent or CLI.
-- A small, hackable codebase (~3.9k LOC) to extend.
+- Embeddable memory inside a Rust agent or CLI, with optional in-process REST/MCP.
+- A small, hackable codebase (~6.2k LOC) to extend.
 
 ## Closing the gap (roadmap)
 
 Reasonable next steps for hindsight-rs, in rough order of impact:
 
 1. Optional local embedding backend (e.g. ONNX/fastembed) for real semantic vectors offline.
-2. MCP server mode (`hindsight-rs mcp`) exposing retain/recall/reflect as tools.
-3. Background consolidation + mental-model refresh (daemon or on-write debounce).
-4. Evidence quotes and proof counts on observations (refine-not-replace).
-5. Retrieval benchmarks on a public dataset to make quality claims measurable.
-6. Optional Postgres backend behind the same store trait.
+2. A real background worker/daemon (file-watch or on-write debounce) instead of polling.
+3. Auth and multi-tenant controls for `serve` / `mcp` deployments.
+4. Retrieval benchmarks on a public dataset to make quality claims measurable.
+5. Optional Postgres backend behind the same store trait.
 
 ## Verification
 
-hindsight-rs v0.1.1 is validated by:
+hindsight-rs v0.2.0 is validated by:
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace --locked` (4 unit + 2 integration tests)
+- `cargo test --workspace --locked` (8 unit + 5 integration tests)
+- End-to-end smoke tests of the REST socket server and the MCP stdio server
 - CI on Linux, macOS, and Windows
 - Tagged releases producing signed-checksum archives for 5 targets

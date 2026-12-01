@@ -180,6 +180,12 @@ pub struct ConsolidatedObservation {
     pub confidence: f32,
     pub evidence_ids: Vec<String>,
     pub entities: Vec<ExtractedEntity>,
+    /// Cluster topic used to refine an existing observation instead of duplicating it.
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// Exact source snippets backing this observation.
+    #[serde(default)]
+    pub evidence_quotes: Vec<String>,
 }
 
 /// LLM / reasoning backend for `retain`, `consolidate`, and `reflect`.
@@ -350,6 +356,8 @@ impl LlmProvider for HeuristicLlm {
                     .into_iter()
                     .map(|(name, entity_type)| ExtractedEntity { name, entity_type })
                     .collect(),
+                topic: Some(topic),
+                evidence_quotes: snippets,
             });
         }
 
@@ -368,20 +376,33 @@ impl LlmProvider for HeuristicLlm {
 
         // 1. Hierarchical lookup: check Mental Models first.
         if !mental_models.is_empty() {
-            let mm_lines: Vec<String> = mental_models
+            let render = |mm: &MentalModel| {
+                let single_line = mm
+                    .content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("- **{}**: {}", mm.name, single_line)
+            };
+            let is_decision = |mm: &&MentalModel| mm.kind == "decision" || mm.kind == "directive";
+            let decisions: Vec<String> = mental_models
                 .iter()
-                .map(|mm| {
-                    let single_line = mm
-                        .content
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    format!("- **{}**: {}", mm.name, single_line)
-                })
+                .filter(is_decision)
+                .map(render)
                 .collect();
-            sections.push(format!("### Mental Models\n{}", mm_lines.join("\n")));
+            let summaries: Vec<String> = mental_models
+                .iter()
+                .filter(|mm| !is_decision(mm))
+                .map(render)
+                .collect();
+            if !decisions.is_empty() {
+                sections.push(format!("### Decision Models\n{}", decisions.join("\n")));
+            }
+            if !summaries.is_empty() {
+                sections.push(format!("### Mental Models\n{}", summaries.join("\n")));
+            }
         }
 
         if memories.is_empty() && mental_models.is_empty() {
@@ -650,7 +671,12 @@ impl LlmProvider for OpenAiLlm {
         );
         let mm_text: Vec<String> = mental_models
             .iter()
-            .map(|m| format!("[MentalModel: {}] {}", m.name, m.content))
+            .map(|m| {
+                format!(
+                    "[MentalModel kind={} name={}] {}",
+                    m.kind, m.name, m.content
+                )
+            })
             .collect();
         let mem_text: Vec<String> = memories
             .iter()
@@ -771,18 +797,30 @@ fn infer_entity_links(text: &str, entities: &[ExtractedEntity]) -> Vec<Extracted
     }
     let lower = text.to_ascii_lowercase();
     let relation = [
+        ("because of", "caused_by"),
+        ("because", "caused_by"),
+        ("due to", "caused_by"),
+        ("caused", "caused"),
+        ("led to", "led_to"),
+        ("resulted in", "led_to"),
+        ("enables", "enables"),
+        ("blocks", "blocks"),
+        ("depends on", "depends_on"),
+        ("requires", "requires"),
+        ("followed by", "followed_by"),
+        ("before", "precedes"),
+        ("after", "preceded_by"),
+        ("then", "followed_by"),
         ("uses", "uses"),
         ("using", "uses"),
         ("migrated", "migrated_to"),
         ("replaced", "replaced"),
         ("fixed", "fixed"),
-        ("caused", "caused"),
-        ("depends on", "depends_on"),
-        ("requires", "requires"),
         ("prefers", "prefers"),
         ("built", "built"),
         ("deployed", "deployed"),
         ("integrates", "integrates_with"),
+        ("related to", "related_to"),
     ]
     .iter()
     .find(|(kw, _)| lower.contains(kw))

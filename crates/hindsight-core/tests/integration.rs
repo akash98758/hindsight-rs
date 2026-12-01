@@ -144,3 +144,142 @@ fn graph_traversal_connects_multi_hop_entities() {
     assert_eq!(seed.name, "ServiceAlpha");
     assert!(edges.len() >= 2);
 }
+
+fn observations(engine: &HindsightEngine, bank: &str) -> Vec<hindsight_core::MemoryUnit> {
+    engine
+        .export_bank(bank)
+        .unwrap()
+        .memories
+        .into_iter()
+        .filter(|m| m.kind == MemoryKind::Observation)
+        .collect()
+}
+
+#[test]
+fn consolidation_refines_existing_observation_instead_of_duplicating() {
+    let engine = HindsightEngine::open_in_memory().unwrap();
+    engine
+        .create_bank("refine", None, None, Disposition::default())
+        .unwrap();
+
+    engine
+        .retain(
+            "refine",
+            RetainItem::new("PostgreSQL uses MVCC. PostgreSQL uses WAL for durability."),
+        )
+        .unwrap();
+    let first = engine.consolidate("refine").unwrap();
+    assert!(first.observations_created >= 1);
+
+    let stats_before = engine.stats("refine").unwrap();
+    let obs_before = observations(&engine, "refine");
+    assert_eq!(obs_before.len(), stats_before.observation_count as usize);
+    let proof_before = obs_before
+        .iter()
+        .map(|o| o.proof_count())
+        .max()
+        .unwrap_or(0);
+    assert!(obs_before.iter().any(|o| !o.evidence_quotes().is_empty()));
+
+    engine
+        .retain(
+            "refine",
+            RetainItem::new("PostgreSQL supports JSONB. PostgreSQL added partitioning."),
+        )
+        .unwrap();
+    let second = engine.consolidate("refine").unwrap();
+    assert!(second.observations_updated >= 1);
+
+    let stats_after = engine.stats("refine").unwrap();
+    assert_eq!(
+        stats_after.observation_count,
+        stats_before.observation_count
+    );
+
+    let obs_after = observations(&engine, "refine");
+    let proof_after = obs_after.iter().map(|o| o.proof_count()).max().unwrap_or(0);
+    assert!(proof_after > proof_before);
+}
+
+#[test]
+fn decision_mental_model_kind_is_persisted_and_reflected() {
+    let engine = HindsightEngine::open_in_memory().unwrap();
+    engine
+        .create_bank("mm", None, None, Disposition::default())
+        .unwrap();
+    engine
+        .retain(
+            "mm",
+            RetainItem::new("We decided to use PostgreSQL for the billing database."),
+        )
+        .unwrap();
+
+    let created = engine
+        .create_mental_model_with_kind(
+            "mm",
+            "db-choice",
+            "What database did we choose?",
+            vec![],
+            "decision",
+        )
+        .unwrap();
+    assert_eq!(created.kind, "decision");
+
+    let fetched = engine.get_mental_model("mm", "db-choice").unwrap();
+    assert_eq!(fetched.kind, "decision");
+    assert!(
+        engine
+            .list_mental_models("mm")
+            .unwrap()
+            .iter()
+            .any(|m| m.kind == "decision")
+    );
+
+    let reflected = engine
+        .reflect(ReflectRequest::new("mm", "database choice"))
+        .unwrap();
+    assert!(reflected.answer.contains("Decision Models"));
+}
+
+#[test]
+fn http_dispatch_covers_retain_recall_and_stats() {
+    let engine = HindsightEngine::open_in_memory().unwrap();
+
+    let (status, _) = hindsight_core::http::dispatch(
+        &engine,
+        "POST",
+        "/banks",
+        br#"{"id":"http","mission":"REST parity"}"#,
+    );
+    assert_eq!(status, 200);
+
+    let (status, _) = hindsight_core::http::dispatch(
+        &engine,
+        "POST",
+        "/banks/http/retain",
+        br#"{"content":"Alice deployed PostgreSQL to production."}"#,
+    );
+    assert_eq!(status, 200);
+
+    let (status, body) = hindsight_core::http::dispatch(
+        &engine,
+        "POST",
+        "/banks/http/recall",
+        br#"{"query":"PostgreSQL deployment"}"#,
+    );
+    assert_eq!(status, 200);
+    assert!(
+        body["memories"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+    );
+    let (status, stats) = hindsight_core::http::dispatch(&engine, "GET", "/banks/http/stats", b"");
+    assert_eq!(status, 200);
+    let total_facts =
+        stats["world_count"].as_u64().unwrap() + stats["experience_count"].as_u64().unwrap();
+    assert!(total_facts >= 1);
+
+    let (status, _) = hindsight_core::http::dispatch(&engine, "GET", "/health", b"");
+    assert_eq!(status, 200);
+}

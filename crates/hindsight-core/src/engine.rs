@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use chrono::Utc;
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::Result;
@@ -267,19 +268,81 @@ impl HindsightEngine {
 
         let existing_observations =
             self.store
-                .list_memories_by_kind(bank_id, MemoryKind::Observation, 100)?;
+                .list_memories_by_kind(bank_id, MemoryKind::Observation, 200)?;
         let generated = self
             .llm
             .consolidate(&bank, &facts, &existing_observations)?;
 
         let mut observations_created = 0usize;
+        let mut observations_updated = 0usize;
+
         if !generated.is_empty() {
             let texts: Vec<&str> = generated.iter().map(|o| o.content.as_str()).collect();
             let embeddings = self.embedder.embed(&texts)?;
 
+            let fact_content: HashMap<&str, &str> = facts
+                .iter()
+                .map(|f| (f.id.as_str(), f.content.as_str()))
+                .collect();
+
             for (obs, emb) in generated.into_iter().zip(embeddings) {
+                // Resolve exact source quotes when the provider did not supply them.
+                let quotes: Vec<String> = if obs.evidence_quotes.is_empty() {
+                    obs.evidence_ids
+                        .iter()
+                        .filter_map(|id| fact_content.get(id.as_str()).map(|s| s.to_string()))
+                        .collect()
+                } else {
+                    obs.evidence_quotes.clone()
+                };
+
+                // Refine-not-replace: prefer an existing observation on the same topic,
+                // then fall back to a high-similarity embedding match.
+                let mut existing_id: Option<String> = None;
+                if let Some(topic) = &obs.topic {
+                    existing_id = existing_observations
+                        .iter()
+                        .find(|o| {
+                            o.metadata.get("topic").and_then(|v| v.as_str()) == Some(topic.as_str())
+                        })
+                        .map(|o| o.id.clone());
+                }
+                if existing_id.is_none() {
+                    let hits = self.store.search_semantic(
+                        bank_id,
+                        &emb,
+                        &[MemoryKind::Observation],
+                        &[],
+                        3,
+                    )?;
+                    if let Some((id, sim)) = hits.into_iter().next()
+                        && sim >= 0.90
+                    {
+                        existing_id = Some(id);
+                    }
+                }
+
+                if let Some(id) = existing_id {
+                    self.store.refine_observation(
+                        &id,
+                        &obs.evidence_ids,
+                        &quotes,
+                        obs.confidence,
+                    )?;
+                    observations_updated += 1;
+                    continue;
+                }
+
                 let mem_id = Uuid::new_v4().to_string();
                 let now = Utc::now();
+                let mut metadata = BTreeMap::new();
+                if let Some(topic) = &obs.topic {
+                    metadata.insert("topic".to_string(), json!(topic));
+                }
+                metadata.insert("proof_count".to_string(), json!(obs.evidence_ids.len()));
+                metadata.insert("evidence_quotes".to_string(), json!(quotes));
+                metadata.insert("last_refined_at".to_string(), json!(now.to_rfc3339()));
+
                 let unit = MemoryUnit {
                     id: mem_id.clone(),
                     bank_id: bank_id.to_string(),
@@ -292,7 +355,7 @@ impl HindsightEngine {
                     confidence: obs.confidence,
                     evidence_ids: obs.evidence_ids,
                     tags: Vec::new(),
-                    metadata: BTreeMap::new(),
+                    metadata,
                     consolidated: true,
                     created_at: now,
                 };
@@ -315,7 +378,7 @@ impl HindsightEngine {
             bank_id: bank_id.to_string(),
             facts_processed: fact_ids.len(),
             observations_created,
-            observations_updated: 0,
+            observations_updated,
         })
     }
 
@@ -352,6 +415,8 @@ impl HindsightEngine {
                 kind: sm.memory.kind,
                 content: sm.memory.content.clone(),
                 occurred_at: sm.memory.occurred_start.unwrap_or(sm.memory.mentioned_at),
+                proof_count: sm.memory.proof_count(),
+                evidence_quotes: sm.memory.evidence_quotes(),
             })
             .collect();
 
@@ -381,6 +446,18 @@ impl HindsightEngine {
         source_query: &str,
         tags: Vec<String>,
     ) -> Result<MentalModel> {
+        self.create_mental_model_with_kind(bank_id, name, source_query, tags, "summary")
+    }
+
+    /// Creates a mental model with an explicit kind: `summary`, `decision`, or `directive`.
+    pub fn create_mental_model_with_kind(
+        &self,
+        bank_id: &str,
+        name: &str,
+        source_query: &str,
+        tags: Vec<String>,
+        kind: &str,
+    ) -> Result<MentalModel> {
         let _ = self.store.ensure_bank(bank_id)?;
         let reflect = self.reflect(ReflectRequest {
             bank_id: bank_id.to_string(),
@@ -398,6 +475,7 @@ impl HindsightEngine {
             name: name.to_string(),
             source_query: source_query.to_string(),
             content: reflect.answer,
+            kind: kind.to_string(),
             tags,
             last_refreshed_at: now,
             created_at: now,

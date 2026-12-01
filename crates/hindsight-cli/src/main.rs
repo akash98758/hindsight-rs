@@ -70,7 +70,7 @@ enum Commands {
     /// Synthesize a disposition-aware answer with citations (Reflect)
     Reflect(ReflectArgs),
     /// Consolidate raw world/experience facts into higher-level observations
-    Consolidate,
+    Consolidate(ConsolidateArgs),
     /// Manage standing Mental Models
     Model {
         #[command(subcommand)]
@@ -96,6 +96,15 @@ enum Commands {
     },
     /// Import a memory bank JSON snapshot
     Import { input: PathBuf },
+    /// Run the local REST API server
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, short = 'p', default_value_t = 8080)]
+        port: u16,
+    },
+    /// Run the MCP (Model Context Protocol) stdio server
+    Mcp,
 }
 
 #[derive(Debug, Subcommand)]
@@ -141,6 +150,19 @@ struct RetainArgs {
     /// Explicit RFC3339 timestamp for the event/mention
     #[arg(long)]
     timestamp: Option<String>,
+    /// Immediately consolidate newly retained facts into observations
+    #[arg(long)]
+    auto_consolidate: bool,
+}
+
+#[derive(Debug, Args)]
+struct ConsolidateArgs {
+    /// Continuously consolidate on an interval until interrupted
+    #[arg(long)]
+    watch: bool,
+    /// Seconds between watch iterations
+    #[arg(long, default_value_t = 30)]
+    interval_secs: u64,
 }
 
 #[derive(Debug, Args)]
@@ -197,6 +219,9 @@ enum ModelAction {
         query: String,
         #[arg(long = "tag", short = 't')]
         tags: Vec<String>,
+        /// Model kind: summary, decision, or directive
+        #[arg(long, default_value = "summary")]
+        kind: String,
     },
     /// List Mental Models in the bank
     List,
@@ -343,8 +368,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             item.timestamp = timestamp;
 
             let res = engine.retain(&cli.bank, item)?;
+            let consolidation = if args.auto_consolidate {
+                Some(engine.consolidate(&cli.bank)?)
+            } else {
+                None
+            };
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
+                if let Some(consolidation) = consolidation {
+                    let payload = serde_json::json!({
+                        "retain": res,
+                        "consolidate": consolidation,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
             } else {
                 println!(
                     "Retained {} memory unit(s) into '{}' ({} entities linked, {} graph edges):",
@@ -352,6 +390,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 for f in &res.facts {
                     println!("  - [{} | {}] {}", &f.id[..8], f.kind, f.content);
+                }
+                if let Some(c) = &consolidation {
+                    println!(
+                        "Auto-consolidated {} facts -> {} new, {} refined observations.",
+                        c.facts_processed, c.observations_created, c.observations_updated
+                    );
                 }
             }
         }
@@ -456,25 +500,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Commands::Consolidate => {
+        Commands::Consolidate(args) => loop {
             let res = engine.consolidate(&cli.bank)?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
+                println!("{}", serde_json::to_string(&res)?);
             } else {
                 println!(
-                    "Consolidated {} facts in '{}' -> {} new observation(s).",
-                    res.facts_processed, res.bank_id, res.observations_created
+                    "Consolidated {} facts in '{}' -> {} new, {} refined observation(s).",
+                    res.facts_processed,
+                    res.bank_id,
+                    res.observations_created,
+                    res.observations_updated
                 );
             }
-        }
+            if !args.watch {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(args.interval_secs.max(1)));
+        },
 
         Commands::Model { action } => match action {
-            ModelAction::Create { name, query, tags } => {
-                let mm = engine.create_mental_model(&cli.bank, &name, &query, tags)?;
+            ModelAction::Create {
+                name,
+                query,
+                tags,
+                kind,
+            } => {
+                if !matches!(kind.as_str(), "summary" | "decision" | "directive") {
+                    return Err(format!(
+                        "invalid model kind '{kind}', expected summary, decision, or directive"
+                    )
+                    .into());
+                }
+                let mm =
+                    engine.create_mental_model_with_kind(&cli.bank, &name, &query, tags, &kind)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&mm)?);
                 } else {
-                    println!("Mental model '{}' created:\n{}", mm.name, mm.content);
+                    println!(
+                        "Mental model '{}' (kind: {}) created:\n{}",
+                        mm.name, mm.kind, mm.content
+                    );
                 }
             }
             ModelAction::List => {
@@ -486,8 +552,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     for mm in models {
                         println!(
-                            "{}\t(query: \"{}\")\trefreshed {}",
+                            "{}\t[{}]\t(query: \"{}\")\trefreshed {}",
                             mm.name,
+                            mm.kind,
                             mm.source_query,
                             mm.last_refreshed_at.format("%Y-%m-%d %H:%M")
                         );
@@ -500,6 +567,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{}", serde_json::to_string_pretty(&mm)?);
                 } else {
                     println!("Name:      {}", mm.name);
+                    println!("Kind:      {}", mm.kind);
                     println!("Query:     {}", mm.source_query);
                     println!("Refreshed: {}", mm.last_refreshed_at.to_rfc3339());
                     println!("\n{}", mm.content);
@@ -615,6 +683,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     stats.entity_count
                 );
             }
+        }
+
+        Commands::Serve { host, port } => {
+            hindsight_core::http::serve(engine, &host, port)?;
+        }
+
+        Commands::Mcp => {
+            hindsight_core::mcp::serve(engine)?;
         }
     }
 
