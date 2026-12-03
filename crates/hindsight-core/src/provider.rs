@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -6,12 +7,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{HindsightError, Result};
 use crate::temporal::extract_temporal_window;
-use crate::types::{MemoryBank, MemoryKind, MemoryUnit, MentalModel, ScoredMemory};
+use crate::types::{
+    MemoryBank, MemoryKind, MemoryUnit, MentalModel, MentalModelKind, ScoredMemory,
+};
 
 /// Embedding model abstraction for semantic vector retrieval.
 pub trait Embedder: Send + Sync {
     fn dimensions(&self) -> usize;
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+
+    /// Stable identity of this embedder. Recorded per memory so a later embedder
+    /// change is detected instead of silently comparing vectors from two spaces.
+    fn name(&self) -> &str;
 
     fn embed_one(&self, text: &str) -> Result<Vec<f32>> {
         let mut out = self.embed(&[text])?;
@@ -75,6 +82,10 @@ impl Embedder for LocalHashEmbedder {
         self.dims
     }
 
+    fn name(&self) -> &str {
+        "local-hash"
+    }
+
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         Ok(texts.iter().map(|t| self.embed_single(t)).collect())
     }
@@ -108,6 +119,10 @@ impl OpenAiEmbedder {
 impl Embedder for OpenAiEmbedder {
     fn dimensions(&self) -> usize {
         self.dims
+    }
+
+    fn name(&self) -> &str {
+        &self.model
     }
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -314,9 +329,15 @@ impl LlmProvider for HeuristicLlm {
 
         let mut observations = Vec::new();
         for (topic, mut group) in clusters {
-            if group.len() < 2 && facts.len() > 2 {
-                // Singletons wait for corroboration unless the whole batch is tiny.
-                continue;
+            if group.len() < 2 {
+                // A lone fact is only worth consolidating when it refines an existing
+                // observation on the same topic; otherwise it waits for corroboration.
+                let refines_existing = existing_observations.iter().any(|o| {
+                    o.metadata.get("topic").and_then(|v| v.as_str()) == Some(topic.as_str())
+                });
+                if !refines_existing {
+                    continue;
+                }
             }
             group.sort_by_key(|m| m.mentioned_at);
 
@@ -386,7 +407,12 @@ impl LlmProvider for HeuristicLlm {
                     .join(" ");
                 format!("- **{}**: {}", mm.name, single_line)
             };
-            let is_decision = |mm: &&MentalModel| mm.kind == "decision" || mm.kind == "directive";
+            let is_decision = |mm: &&MentalModel| {
+                matches!(
+                    mm.kind,
+                    MentalModelKind::Decision | MentalModelKind::Directive
+                )
+            };
             let decisions: Vec<String> = mental_models
                 .iter()
                 .filter(is_decision)
@@ -725,6 +751,14 @@ pub fn canonicalize(name: &str) -> String {
 
 /// Extracts candidate named entities and technical identifiers from free text.
 pub fn extract_entities_from_text(text: &str) -> Vec<ExtractedEntity> {
+    static CAPITALIZED_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b([A-Z][a-zA-Z0-9_-]*(?:\s+[A-Z][a-zA-Z0-9_-]*)*)\b").unwrap()
+    });
+    static TECH_IDENTIFIER_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b([a-zA-Z][a-zA-Z0-9]*(?:[_-][a-zA-Z0-9]+)+)\b").unwrap());
+    static MENTION_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"@([a-zA-Z0-9_.-]+)").unwrap());
+
     let mut seen = HashSet::new();
     let mut entities = Vec::new();
 
@@ -748,44 +782,38 @@ pub fn extract_entities_from_text(text: &str) -> Vec<ExtractedEntity> {
     };
 
     // 1. Capitalized multi-word phrases or proper nouns (e.g., "PostgreSQL", "Vectorize Hindsight", "Alice")
-    if let Ok(cap_re) = Regex::new(r"\b([A-Z][a-zA-Z0-9_-]*(?:\s+[A-Z][a-zA-Z0-9_-]*)*)\b") {
-        for cap in cap_re.captures_iter(text) {
-            let mut words: Vec<&str> = cap[1].split_whitespace().collect();
-            while let Some(first) = words.first() {
-                if is_sentence_starter_stopword(&first.to_ascii_lowercase()) {
-                    words.remove(0);
-                } else {
-                    break;
-                }
-            }
-            if words.is_empty() {
-                continue;
-            }
-            let phrase = words.join(" ");
-            let etype = if phrase
-                .chars()
-                .all(|c| c.is_uppercase() || c.is_ascii_digit() || c == '_')
-            {
-                "acronym"
+    for cap in CAPITALIZED_RE.captures_iter(text) {
+        let mut words: Vec<&str> = cap[1].split_whitespace().collect();
+        while let Some(first) = words.first() {
+            if is_sentence_starter_stopword(&first.to_ascii_lowercase()) {
+                words.remove(0);
             } else {
-                "entity"
-            };
-            push_entity(phrase, etype);
+                break;
+            }
         }
+        if words.is_empty() {
+            continue;
+        }
+        let phrase = words.join(" ");
+        let etype = if phrase
+            .chars()
+            .all(|c| c.is_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            "acronym"
+        } else {
+            "entity"
+        };
+        push_entity(phrase, etype);
     }
 
     // 2. Technical snake_case / kebab-case / dotted identifiers (e.g., `pgvector`, `memory_bank`, `cargo-test`)
-    if let Ok(tech_re) = Regex::new(r"\b([a-zA-Z][a-zA-Z0-9]*(?:[_-][a-zA-Z0-9]+)+)\b") {
-        for cap in tech_re.captures_iter(text) {
-            push_entity(cap[1].to_string(), "identifier");
-        }
+    for cap in TECH_IDENTIFIER_RE.captures_iter(text) {
+        push_entity(cap[1].to_string(), "identifier");
     }
 
     // 3. @mentions
-    if let Ok(mention_re) = Regex::new(r"@([a-zA-Z0-9_.-]+)") {
-        for cap in mention_re.captures_iter(text) {
-            push_entity(cap[1].to_string(), "person");
-        }
+    for cap in MENTION_RE.captures_iter(text) {
+        push_entity(cap[1].to_string(), "person");
     }
 
     entities

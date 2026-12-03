@@ -1,16 +1,18 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 use uuid::Uuid;
 
 use crate::error::{HindsightError, Result};
-use crate::provider::{canonicalize, cosine_similarity, tokenize_normalized};
+use crate::provider::{canonicalize, tokenize_normalized};
 use crate::temporal::temporal_score;
 use crate::types::{
     BankExport, BankStats, Disposition, Entity, EntityLink, EntityNeighborhood, MemoryBank,
-    MemoryKind, MemoryUnit, MentalModel, TemporalWindow,
+    MemoryEntityLink, MemoryKind, MemoryUnit, MentalModel, TemporalWindow,
 };
 
 /// Parameters for Arm 3 entity-graph spreading activation search.
@@ -28,7 +30,98 @@ pub struct GraphSearchParams<'a> {
 /// vector embeddings, entity graph, and mental models.
 pub struct SqliteStore {
     conn: Connection,
+    /// Decoded embedding vectors per bank, so the semantic arm skips SQL and blob
+    /// decoding once a bank is warm. Any insert or delete in a bank drops its entry.
+    vector_cache: RefCell<HashMap<String, Arc<BankVectors>>>,
 }
+
+/// A bank's embeddings laid out in one contiguous `f32` arena (row i is
+/// `data[offsets[i]..offsets[i+1]]`). Compared with one `Vec<f32>` per row, this
+/// keeps the exact-scan dot product linear in memory and free of per-row pointer
+/// chasing, which is what made the old layout slow at scale. Variable-length rows
+/// are kept so a bank that mixed embedders (and therefore dimensions) stays correct.
+struct BankVectors {
+    data: Vec<f32>,
+    offsets: Vec<usize>,
+    ids: Vec<String>,
+    kinds: Vec<MemoryKind>,
+    tags: Vec<Vec<String>>,
+    /// Embedder that produced each vector (`None` for rows written before provenance).
+    models: Vec<Option<String>>,
+}
+
+impl BankVectors {
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn row(&self, i: usize) -> &[f32] {
+        &self.data[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+
+/// Largest bank (in vectors) kept in the in-process cache; bigger banks scan SQL each recall.
+const VECTOR_CACHE_CAP: usize = 200_000;
+
+/// Minimum cosine similarity for the semantic arm to contribute a candidate.
+pub const SEMANTIC_FLOOR: f32 = 0.02;
+
+/// Result of the semantic arm: ranked hits plus a provenance mismatch count.
+#[derive(Debug, Default)]
+pub struct SemanticSearch {
+    pub hits: Vec<(String, f32)>,
+    /// Memories whose stored embedding came from a different model or dimension.
+    pub mismatched: usize,
+}
+
+/// Numbered schema migrations, applied in order; `PRAGMA user_version` stores how
+/// many have been applied. Version 0 is the original layout created by the baseline
+/// DDL in `init_schema`.
+const MIGRATIONS: &[&str] = &[
+    // 1: document provenance, so re-ingesting a document can replace its old facts.
+    "BEGIN;
+     ALTER TABLE memories ADD COLUMN document_id TEXT;
+     CREATE INDEX IF NOT EXISTS idx_memories_bank_document ON memories(bank_id, document_id);
+     COMMIT;",
+    // 2: embedder provenance per memory.
+    "BEGIN;
+     ALTER TABLE memories ADD COLUMN embed_model TEXT;
+     ALTER TABLE memories ADD COLUMN embed_dims INTEGER;
+     COMMIT;",
+    // 3: one row per distinct edge. Older databases may hold duplicate edges, so the
+    // survivor absorbs their support (weight bump) before the unique index is built.
+    "BEGIN;
+     UPDATE entity_links SET weight = MIN(2.0, weight + 0.1 * (
+         SELECT COUNT(*) FROM entity_links c
+         WHERE c.bank_id = entity_links.bank_id
+           AND c.source_entity_id = entity_links.source_entity_id
+           AND c.target_entity_id = entity_links.target_entity_id
+           AND c.relation = entity_links.relation) - 0.1)
+     WHERE rowid IN (
+         SELECT MIN(rowid) FROM entity_links
+         GROUP BY bank_id, source_entity_id, target_entity_id, relation);
+     DELETE FROM entity_links WHERE rowid NOT IN (
+         SELECT MIN(rowid) FROM entity_links
+         GROUP BY bank_id, source_entity_id, target_entity_id, relation);
+     CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_links_edge
+         ON entity_links(bank_id, source_entity_id, target_entity_id, relation);
+     COMMIT;",
+    // 4: indexable recency key. The temporal arm used to sort every in-range row by
+    // COALESCE(occurred_end, occurred_start, mentioned_at), which no index can serve.
+    // Persisting that expression lets (bank_id, effective_at) answer the passive-recency
+    // path with a bounded index scan instead of a full sort.
+    "BEGIN;
+     ALTER TABLE memories ADD COLUMN effective_at TEXT;
+     UPDATE memories SET effective_at = COALESCE(occurred_end, occurred_start, mentioned_at);
+     CREATE INDEX IF NOT EXISTS idx_memories_bank_effective_at
+         ON memories(bank_id, effective_at);
+     COMMIT;",
+];
+
+/// Column list shared by every memory read, in `row_to_memory_raw` order.
+const MEMORY_COLUMNS: &str = "id, bank_id, kind, content, context, occurred_start, occurred_end,
+       mentioned_at, confidence, evidence_ids_json, tags_json, metadata_json,
+       consolidated, created_at, document_id";
 
 impl SqliteStore {
     /// Opens (or creates) a SQLite database at `path` and initializes the schema.
@@ -39,7 +132,10 @@ impl SqliteStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            vector_cache: RefCell::new(HashMap::new()),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -47,7 +143,10 @@ impl SqliteStore {
     /// Opens an ephemeral in-memory SQLite database (ideal for tests).
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            vector_cache: RefCell::new(HashMap::new()),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -57,6 +156,9 @@ impl SqliteStore {
             self.conn
                 .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0));
         self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        // WAL + NORMAL: commits no longer fsync per write. Recent commits may be lost
+        // on an OS or power failure, but the database stays consistent.
+        self.conn.pragma_update(None, "synchronous", "NORMAL")?;
 
         self.conn.execute_batch(
             r#"
@@ -95,6 +197,8 @@ impl SqliteStore {
                 ON memories(bank_id, mentioned_at DESC);
             CREATE INDEX IF NOT EXISTS idx_memories_bank_consolidated
                 ON memories(bank_id, consolidated);
+            CREATE INDEX IF NOT EXISTS idx_memories_bank_content
+                ON memories(bank_id, content);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
                 content,
@@ -114,7 +218,11 @@ impl SqliteStore {
                 VALUES ('delete', old.rowid, old.content, COALESCE(old.context, ''));
             END;
 
-            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+            -- Only content/context changes touch the index. An UPDATE OF-everything
+            -- trigger would re-index each row whenever an unrelated column flips
+            -- (for example `consolidated` during consolidation).
+            DROP TRIGGER IF EXISTS memories_au;
+            CREATE TRIGGER memories_au AFTER UPDATE OF content, context ON memories BEGIN
                 INSERT INTO memories_fts(memories_fts, rowid, content, context)
                 VALUES ('delete', old.rowid, old.content, COALESCE(old.context, ''));
                 INSERT INTO memories_fts(rowid, content, context)
@@ -176,12 +284,36 @@ impl SqliteStore {
             );
             "#,
         )?;
+        // Pre-migration databases may predate the mental-model `kind` column.
         self.ensure_column(
             "mental_models",
             "kind",
             "kind TEXT NOT NULL DEFAULT 'summary'",
         )?;
+
+        let applied: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let applied = applied.clamp(0, MIGRATIONS.len() as i64) as usize;
+        for (version, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
+            self.conn.execute_batch(sql)?;
+            self.conn
+                .pragma_update(None, "user_version", (version + 1) as i64)?;
+        }
         Ok(())
+    }
+
+    /// Number of the newest schema migration this build understands.
+    pub fn schema_version() -> usize {
+        MIGRATIONS.len()
+    }
+
+    /// Migration level currently applied to this database.
+    pub fn applied_schema_version(&self) -> Result<usize> {
+        let v: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(v.max(0) as usize)
     }
 
     /// Adds a column to an existing table when an older schema is detected.
@@ -204,6 +336,35 @@ impl SqliteStore {
                 .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl}"))?;
         }
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Transactions
+    // -------------------------------------------------------------------------
+
+    /// Begins a write transaction (no-op when one is already open on this connection).
+    pub fn begin(&self) -> Result<()> {
+        if !self.conn.is_autocommit() {
+            return Ok(());
+        }
+        self.conn.execute_batch("BEGIN")?;
+        Ok(())
+    }
+
+    /// Commits the open transaction (no-op when autocommit is active).
+    pub fn commit(&self) -> Result<()> {
+        if self.conn.is_autocommit() {
+            return Ok(());
+        }
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    /// Rolls back the open transaction (no-op when autocommit is active).
+    pub fn rollback(&self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -327,6 +488,7 @@ impl SqliteStore {
         let affected = self
             .conn
             .execute("DELETE FROM banks WHERE id = ?1", params![id])?;
+        self.vector_cache.borrow_mut().remove(id);
         Ok(affected > 0)
     }
 
@@ -334,11 +496,23 @@ impl SqliteStore {
     // Memories & Entities
     // -------------------------------------------------------------------------
 
-    pub fn insert_memory(&self, mem: &MemoryUnit, embedding: Option<&[f32]>) -> Result<()> {
+    /// Inserts a memory. `embed_model` names the embedder that produced `embedding`
+    /// so a later embedder change can be detected instead of silently degrading recall.
+    pub fn insert_memory(
+        &self,
+        mem: &MemoryUnit,
+        embedding: Option<&[f32]>,
+        embed_model: Option<&str>,
+    ) -> Result<()> {
         let evidence_json = serde_json::to_string(&mem.evidence_ids)?;
         let tags_json = serde_json::to_string(&mem.tags)?;
         let meta_json = serde_json::to_string(&mem.metadata)?;
         let blob = embedding.map(encode_f32_slice);
+        let effective_at = mem
+            .occurred_end
+            .or(mem.occurred_start)
+            .unwrap_or(mem.mentioned_at)
+            .to_rfc3339();
 
         self.conn.execute(
             r#"
@@ -346,9 +520,10 @@ impl SqliteStore {
                 id, bank_id, kind, content, context,
                 occurred_start, occurred_end, mentioned_at,
                 confidence, evidence_ids_json, tags_json, metadata_json,
-                embedding_blob, consolidated, created_at
+                embedding_blob, consolidated, created_at, document_id, embed_model, embed_dims,
+                effective_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
             "#,
             params![
                 mem.id,
@@ -366,9 +541,127 @@ impl SqliteStore {
                 blob,
                 if mem.consolidated { 1i64 } else { 0i64 },
                 mem.created_at.to_rfc3339(),
+                mem.document_id,
+                embed_model,
+                embedding.map(|e| e.len() as i64),
+                effective_at,
             ],
         )?;
+        self.vector_cache.borrow_mut().remove(&mem.bank_id);
         Ok(())
+    }
+
+    /// Replaces a memory's embedding and provenance (used by `reindex`).
+    pub fn update_memory_embedding(
+        &self,
+        id: &str,
+        embedding: &[f32],
+        embed_model: &str,
+    ) -> Result<()> {
+        let bank: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT bank_id FROM memories WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(bank) = bank else {
+            return Err(HindsightError::NotFound(format!("memory '{id}'")));
+        };
+        self.conn.execute(
+            "UPDATE memories SET embedding_blob = ?1, embed_model = ?2, embed_dims = ?3 WHERE id = ?4",
+            params![encode_f32_slice(embedding), embed_model, embedding.len() as i64, id],
+        )?;
+        self.vector_cache.borrow_mut().remove(&bank);
+        Ok(())
+    }
+
+    /// Deletes one memory. Its entity memberships and graph edges cascade.
+    pub fn delete_memory(&self, id: &str) -> Result<bool> {
+        let bank: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT bank_id FROM memories WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(bank) = bank else {
+            return Ok(false);
+        };
+        self.conn
+            .execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        self.vector_cache.borrow_mut().remove(&bank);
+        Ok(true)
+    }
+
+    /// Deletes every fact retained under `document_id` in a bank.
+    pub fn delete_memories_by_document(&self, bank_id: &str, document_id: &str) -> Result<usize> {
+        let affected = self.conn.execute(
+            "DELETE FROM memories WHERE bank_id = ?1 AND document_id = ?2",
+            params![bank_id, document_id],
+        )?;
+        self.vector_cache.borrow_mut().remove(bank_id);
+        Ok(affected)
+    }
+
+    /// Most recent memories in a bank, newest first.
+    pub fn list_memories(
+        &self,
+        bank_id: &str,
+        kinds: &[MemoryKind],
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<MemoryUnit>> {
+        let mut bind: Vec<Box<dyn ToSql>> = vec![Box::new(bank_id.to_string())];
+        let mut kind_sql = String::new();
+        if !kinds.is_empty() {
+            let placeholders = kinds
+                .iter()
+                .map(|k| {
+                    bind.push(Box::new(k.as_str().to_string()));
+                    format!("?{}", bind.len())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            kind_sql = format!(" AND kind IN ({placeholders})");
+        }
+        bind.push(Box::new(limit as i64));
+        let limit_idx = bind.len();
+        bind.push(Box::new(offset as i64));
+        let sql = format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE bank_id = ?1{kind_sql} ORDER BY mentioned_at DESC, id ASC LIMIT ?{limit_idx} OFFSET ?{}",
+            bind.len()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(bind.iter().map(|b| b.as_ref())),
+            row_to_memory_raw,
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?.into_unit()?);
+        }
+        Ok(out)
+    }
+
+    /// Returns the id of an existing memory in `bank_id` whose content matches
+    /// `content` exactly, used to skip duplicate retains.
+    pub fn find_memory_id_by_content(
+        &self,
+        bank_id: &str,
+        content: &str,
+    ) -> Result<Option<String>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM memories WHERE bank_id = ?1 AND content = ?2 LIMIT 1",
+                params![bank_id, content],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
     }
 
     pub fn upsert_entity(&self, bank_id: &str, name: &str, entity_type: &str) -> Result<Entity> {
@@ -468,6 +761,10 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Records or strengthens an entity edge. Each distinct
+    /// `(source, target, relation)` edge exists once; repeated observations raise its
+    /// weight instead of adding rows, so hubs cannot multiply links without bound.
+    /// Returns `true` when a new edge was created.
     pub fn insert_entity_link(
         &self,
         bank_id: &str,
@@ -476,15 +773,15 @@ impl SqliteStore {
         relation: &str,
         memory_id: &str,
         weight: f32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if source_entity_id == target_entity_id {
-            return Ok(());
+            return Ok(false);
         }
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        self.conn.execute(
+        let inserted = self.conn.execute(
             r#"
-            INSERT INTO entity_links (id, bank_id, source_entity_id, target_entity_id, relation, memory_id, weight, created_at)
+            INSERT OR IGNORE INTO entity_links (id, bank_id, source_entity_id, target_entity_id, relation, memory_id, weight, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             "#,
             params![
@@ -498,19 +795,63 @@ impl SqliteStore {
                 now
             ],
         )?;
-        Ok(())
+        if inserted > 0 {
+            return Ok(true);
+        }
+        self.conn.execute(
+            r#"
+            UPDATE entity_links
+            SET weight = MIN(2.0, weight + 0.1)
+            WHERE bank_id = ?1 AND source_entity_id = ?2 AND target_entity_id = ?3 AND relation = ?4
+            "#,
+            params![bank_id, source_entity_id, target_entity_id, relation],
+        )?;
+        Ok(false)
+    }
+
+    /// Creates an entity or raises its mention count to at least `mention_count`,
+    /// without incrementing on repeat imports.
+    pub fn import_entity(
+        &self,
+        bank_id: &str,
+        name: &str,
+        entity_type: &str,
+        mention_count: u64,
+    ) -> Result<Entity> {
+        let canon = canonicalize(name);
+        let now = Utc::now().to_rfc3339();
+        let new_id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            r#"
+            INSERT INTO entities (id, bank_id, name, canonical_name, entity_type, mention_count, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+            ON CONFLICT(bank_id, canonical_name) DO UPDATE SET
+                mention_count = MAX(mention_count, excluded.mention_count),
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                new_id,
+                bank_id,
+                name,
+                canon,
+                entity_type,
+                mention_count.min(i64::MAX as u64) as i64,
+                now
+            ],
+        )?;
+        let id: String = self.conn.query_row(
+            "SELECT id FROM entities WHERE bank_id = ?1 AND canonical_name = ?2",
+            params![bank_id, canon],
+            |r| r.get(0),
+        )?;
+        self.get_entity(&id)
     }
 
     pub fn get_memory(&self, id: &str) -> Result<MemoryUnit> {
         let row = self
             .conn
             .query_row(
-                r#"
-                SELECT id, bank_id, kind, content, context, occurred_start, occurred_end,
-                       mentioned_at, confidence, evidence_ids_json, tags_json, metadata_json,
-                       consolidated, created_at
-                FROM memories WHERE id = ?1
-                "#,
+                &format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?1"),
                 params![id],
                 row_to_memory_raw,
             )
@@ -545,21 +886,69 @@ impl SqliteStore {
         bank_id: &str,
         limit: usize,
     ) -> Result<Vec<MemoryUnit>> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT id, bank_id, kind, content, context, occurred_start, occurred_end,
-                   mentioned_at, confidence, evidence_ids_json, tags_json, metadata_json,
-                   consolidated, created_at
-            FROM memories
-            WHERE bank_id = ?1 AND kind IN ('world', 'experience') AND consolidated = 0
-            ORDER BY mentioned_at ASC
-            LIMIT ?2
-            "#,
+        self.list_unconsolidated_facts_page(bank_id, None, limit)
+    }
+
+    /// One page of unconsolidated facts in `(mentioned_at, id)` order. Pass the last
+    /// row's `(mentioned_at, id)` as `after` to continue; keyset pagination keeps a
+    /// multi-page consolidation pass from re-reading facts it has already handled.
+    pub fn list_unconsolidated_facts_page(
+        &self,
+        bank_id: &str,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<MemoryUnit>> {
+        let mut sql = format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories
+             WHERE bank_id = ?1 AND kind IN ('world', 'experience') AND consolidated = 0"
+        );
+        let mut bind: Vec<Box<dyn ToSql>> = vec![Box::new(bank_id.to_string())];
+        if let Some((ts, id)) = after {
+            sql.push_str(" AND (mentioned_at > ?2 OR (mentioned_at = ?2 AND id > ?3))");
+            bind.push(Box::new(ts.to_string()));
+            bind.push(Box::new(id.to_string()));
+        }
+        bind.push(Box::new(limit as i64));
+        sql.push_str(&format!(
+            " ORDER BY mentioned_at ASC, id ASC LIMIT ?{}",
+            bind.len()
+        ));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(bind.iter().map(|b| b.as_ref())),
+            row_to_memory_raw,
         )?;
-        let rows = stmt.query_map(params![bank_id, limit as i64], row_to_memory_raw)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?.into_unit()?);
+        }
+        Ok(out)
+    }
+
+    /// Number of facts still waiting for consolidation.
+    pub fn count_unconsolidated(&self, bank_id: &str) -> Result<u64> {
+        let c: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE bank_id = ?1 AND kind IN ('world', 'experience') AND consolidated = 0",
+            params![bank_id],
+            |r| r.get(0),
+        )?;
+        Ok(c.max(0) as u64)
+    }
+
+    /// Ids and text of every memory in a bank (or all banks when `bank_id` is `None`),
+    /// for re-embedding.
+    pub fn list_memory_contents(&self, bank_id: Option<&str>) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(if bank_id.is_some() {
+            "SELECT id, content FROM memories WHERE bank_id = ?1 ORDER BY created_at, id"
+        } else {
+            "SELECT id, content FROM memories ORDER BY bank_id, created_at, id"
+        })?;
+        let rows = stmt.query_map(params![bank_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -570,17 +959,12 @@ impl SqliteStore {
         kind: MemoryKind,
         limit: usize,
     ) -> Result<Vec<MemoryUnit>> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT id, bank_id, kind, content, context, occurred_start, occurred_end,
-                   mentioned_at, confidence, evidence_ids_json, tags_json, metadata_json,
-                   consolidated, created_at
-            FROM memories
-            WHERE bank_id = ?1 AND kind = ?2
-            ORDER BY mentioned_at DESC
-            LIMIT ?3
-            "#,
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories
+             WHERE bank_id = ?1 AND kind = ?2
+             ORDER BY mentioned_at DESC
+             LIMIT ?3"
+        ))?;
         let rows = stmt.query_map(
             params![bank_id, kind.as_str(), limit as i64],
             row_to_memory_raw,
@@ -593,11 +977,14 @@ impl SqliteStore {
     }
 
     pub fn mark_memories_consolidated(&self, ids: &[String]) -> Result<()> {
-        for id in ids {
-            self.conn.execute(
-                "UPDATE memories SET consolidated = 1 WHERE id = ?1",
-                params![id],
-            )?;
+        for chunk in ids.chunks(500) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("UPDATE memories SET consolidated = 1 WHERE id IN ({placeholders})");
+            self.conn
+                .execute(&sql, params_from_iter(chunk.iter().map(String::as_str)))?;
         }
         Ok(())
     }
@@ -716,18 +1103,29 @@ impl SqliteStore {
         let mut edges = Vec::new();
         let mut seen_link_ids = HashSet::new();
 
+        // Two indexed seeks instead of an OR over both endpoints, which would
+        // otherwise scan the bank's whole link table per hop.
+        let mut src_stmt = self.conn.prepare(
+            r#"
+            SELECT id, source_entity_id, target_entity_id, relation, memory_id
+            FROM entity_links
+            WHERE bank_id = ?1 AND source_entity_id = ?2
+            "#,
+        )?;
+        let mut tgt_stmt = self.conn.prepare(
+            r#"
+            SELECT id, source_entity_id, target_entity_id, relation, memory_id
+            FROM entity_links
+            WHERE bank_id = ?1 AND target_entity_id = ?2
+            "#,
+        )?;
+
         while let Some((eid, depth)) = queue.pop_front() {
             if depth >= max_depth {
                 continue;
             }
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT id, source_entity_id, target_entity_id, relation, memory_id
-                FROM entity_links
-                WHERE bank_id = ?1 AND (source_entity_id = ?2 OR target_entity_id = ?2)
-                "#,
-            )?;
-            let rows = stmt.query_map(params![bank_id, eid], |r| {
+            let mut rows = Vec::new();
+            let src_rows = src_stmt.query_map(params![bank_id, eid], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -736,9 +1134,23 @@ impl SqliteStore {
                     r.get::<_, String>(4)?,
                 ))
             })?;
+            for row in src_rows {
+                rows.push(row?);
+            }
+            let tgt_rows = tgt_stmt.query_map(params![bank_id, eid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in tgt_rows {
+                rows.push(row?);
+            }
 
-            for row in rows {
-                let (lid, src_id, tgt_id, rel, mem_id) = row?;
+            for (lid, src_id, tgt_id, rel, mem_id) in rows {
                 if !seen_link_ids.insert(lid) {
                     continue;
                 }
@@ -764,19 +1176,112 @@ impl SqliteStore {
     // -------------------------------------------------------------------------
 
     /// Arm 1: Dense Semantic Vector Similarity Search.
+    ///
+    /// Vectors come from a per-bank in-process cache after the first recall, so a
+    /// warm bank costs one cosine pass and no SQL. Memories embedded by a different
+    /// model than `query_model` (or with a different dimension) are skipped and counted.
     pub fn search_semantic(
         &self,
         bank_id: &str,
         query_vec: &[f32],
+        query_model: &str,
         kinds: &[MemoryKind],
         tags: &[String],
         limit: usize,
-    ) -> Result<Vec<(String, f32)>> {
-        if query_vec.is_empty() {
-            return Ok(Vec::new());
+    ) -> Result<SemanticSearch> {
+        if query_vec.is_empty() || limit == 0 {
+            return Ok(SemanticSearch::default());
         }
+        let bv = self.bank_vectors(bank_id)?;
+        let n = bv.len();
+        if n == 0 {
+            return Ok(SemanticSearch::default());
+        }
+
+        // Small banks stay on one thread. Larger ones split the contiguous arena
+        // across cores; each worker keeps only its top-`limit`, so the merge is
+        // tiny and ids are cloned only for the winners.
+        let threads = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 16)
+            .min(n);
+        let threads = if n < 2048 { 1 } else { threads };
+
+        let mut all: Vec<(usize, f32)> = Vec::new();
+        let mut mismatched = 0usize;
+        if threads <= 1 {
+            let (mut hits, mism) =
+                Self::score_range(&bv, query_vec, query_model, kinds, tags, 0, n);
+            hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+            hits.truncate(limit);
+            all = hits;
+            mismatched = mism;
+        } else {
+            let chunk = n.div_ceil(threads);
+            let partials: Vec<(Vec<(usize, f32)>, usize)> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for t in 0..threads {
+                    let start = t * chunk;
+                    let end = ((t + 1) * chunk).min(n);
+                    if start >= end {
+                        break;
+                    }
+                    let bv_ref = &bv;
+                    handles.push(scope.spawn(move || {
+                        let (mut hits, mism) = Self::score_range(
+                            bv_ref,
+                            query_vec,
+                            query_model,
+                            kinds,
+                            tags,
+                            start,
+                            end,
+                        );
+                        hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        hits.truncate(limit);
+                        (hits, mism)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("semantic scan worker panicked"))
+                    .collect()
+            });
+            for (hits, mism) in partials {
+                all.extend(hits);
+                mismatched += mism;
+            }
+        }
+
+        all.sort_by(|a, b| b.1.total_cmp(&a.1));
+        all.truncate(limit);
+        Ok(SemanticSearch {
+            hits: all
+                .into_iter()
+                .map(|(i, sim)| (bv.ids[i].clone(), sim))
+                .collect(),
+            mismatched,
+        })
+    }
+
+    /// Returns the bank's cached vectors, loading them from SQL on first use.
+    fn bank_vectors(&self, bank_id: &str) -> Result<Arc<BankVectors>> {
+        if let Some(cached) = self.vector_cache.borrow().get(bank_id) {
+            return Ok(Arc::clone(cached));
+        }
+        let loaded = Arc::new(self.load_bank_vectors(bank_id)?);
+        if loaded.len() <= VECTOR_CACHE_CAP {
+            self.vector_cache
+                .borrow_mut()
+                .insert(bank_id.to_string(), Arc::clone(&loaded));
+        }
+        Ok(loaded)
+    }
+
+    fn load_bank_vectors(&self, bank_id: &str) -> Result<BankVectors> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, tags_json, embedding_blob FROM memories WHERE bank_id = ?1 AND embedding_blob IS NOT NULL",
+            "SELECT id, kind, tags_json, embedding_blob, embed_model FROM memories WHERE bank_id = ?1 AND embedding_blob IS NOT NULL",
         )?;
         let rows = stmt.query_map(params![bank_id], |r| {
             Ok((
@@ -784,28 +1289,104 @@ impl SqliteStore {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?;
-
-        let mut scored = Vec::new();
+        let mut bv = BankVectors {
+            data: Vec::new(),
+            offsets: vec![0],
+            ids: Vec::new(),
+            kinds: Vec::new(),
+            tags: Vec::new(),
+            models: Vec::new(),
+        };
         for row in rows {
-            let (id, kind_s, tags_json, blob) = row?;
-            if !matches_kind_filter(&kind_s, kinds) {
+            let (id, kind_s, tags_json, blob, model) = row?;
+            let Ok(kind) = kind_s.parse::<MemoryKind>() else {
                 continue;
-            }
-            if !matches_tags_filter(&tags_json, tags) {
-                continue;
-            }
+            };
             let vec = decode_f32_slice(&blob);
-            let sim = cosine_similarity(query_vec, &vec);
-            if sim > 0.02 {
-                scored.push((id, sim));
+            bv.offsets.push(bv.data.len() + vec.len());
+            bv.data.extend_from_slice(&vec);
+            bv.ids.push(id);
+            bv.kinds.push(kind);
+            bv.tags
+                .push(serde_json::from_str(&tags_json).unwrap_or_default());
+            bv.models.push(model);
+        }
+        Ok(bv)
+    }
+
+    fn score_range(
+        bv: &BankVectors,
+        query_vec: &[f32],
+        query_model: &str,
+        kinds: &[MemoryKind],
+        tags: &[String],
+        start: usize,
+        end: usize,
+    ) -> (Vec<(usize, f32)>, usize) {
+        let mut hits = Vec::new();
+        let mut mismatched = 0usize;
+        let qlen = query_vec.len();
+        for i in start..end {
+            if !matches_kind_filter(bv.kinds[i].as_str(), kinds) {
+                continue;
+            }
+            if !tags.is_empty() && !tags.iter().any(|t| bv.tags[i].contains(t)) {
+                continue;
+            }
+            // Rows from before provenance was recorded are trusted when their
+            // dimension still matches; otherwise a different model's vectors
+            // would be compared in the wrong vector space.
+            let v = bv.row(i);
+            let compatible = match &bv.models[i] {
+                Some(model) => model == query_model && v.len() == qlen,
+                None => v.len() == qlen,
+            };
+            if !compatible {
+                mismatched += 1;
+                continue;
+            }
+            let sim = Self::dot_f32(query_vec, v);
+            if sim > SEMANTIC_FLOOR {
+                hits.push((i, sim));
             }
         }
+        (hits, mismatched)
+    }
 
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scored.truncate(limit);
-        Ok(scored)
+    /// Dot product with eight independent accumulator lanes. Vectors are
+    /// L2-normalized, so this equals cosine similarity; the lanes keep the
+    /// dependency chain short enough for the compiler to vectorize.
+    #[inline]
+    fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len().min(b.len());
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut a4 = 0.0f32;
+        let mut a5 = 0.0f32;
+        let mut a6 = 0.0f32;
+        let mut a7 = 0.0f32;
+        let chunks = n / 8;
+        for c in 0..chunks {
+            let i = c * 8;
+            a0 = a[i].mul_add(b[i], a0);
+            a1 = a[i + 1].mul_add(b[i + 1], a1);
+            a2 = a[i + 2].mul_add(b[i + 2], a2);
+            a3 = a[i + 3].mul_add(b[i + 3], a3);
+            a4 = a[i + 4].mul_add(b[i + 4], a4);
+            a5 = a[i + 5].mul_add(b[i + 5], a5);
+            a6 = a[i + 6].mul_add(b[i + 6], a6);
+            a7 = a[i + 7].mul_add(b[i + 7], a7);
+        }
+        let mut sum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+        for i in (chunks * 8)..n {
+            sum = a[i].mul_add(b[i], sum);
+        }
+        sum
     }
 
     /// Arm 2: Sparse Keyword Search via SQLite FTS5 BM25.
@@ -822,18 +1403,36 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
 
-        let mut stmt = self.conn.prepare(
+        // Push kind filters into the SQL so LIMIT applies to filtered rows.
+        let mut bind: Vec<Box<dyn ToSql>> =
+            vec![Box::new(bank_id.to_string()), Box::new(fts_query.clone())];
+        let mut kind_placeholders = Vec::new();
+        for kind in kinds {
+            let idx = bind.len() + 1;
+            kind_placeholders.push(format!("?{idx}"));
+            bind.push(Box::new(kind.as_str().to_string()));
+        }
+        let kind_clause = if kind_placeholders.is_empty() {
+            String::new()
+        } else {
+            format!("AND m.kind IN ({})", kind_placeholders.join(", "))
+        };
+        let limit_idx = bind.len() + 1;
+        bind.push(Box::new((limit * 3) as i64));
+
+        let sql = format!(
             r#"
             SELECT m.id, m.kind, m.tags_json, -bm25(memories_fts) AS score
             FROM memories_fts
             JOIN memories m ON m.rowid = memories_fts.rowid
-            WHERE m.bank_id = ?1 AND memories_fts MATCH ?2
+            WHERE m.bank_id = ?1 AND memories_fts MATCH ?2 {kind_clause}
             ORDER BY score DESC
-            LIMIT ?3
-            "#,
-        )?;
+            LIMIT ?{limit_idx}
+            "#
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
 
-        let rows = stmt.query_map(params![bank_id, fts_query, (limit * 3) as i64], |r| {
+        let rows = stmt.query_map(params_from_iter(bind.iter().map(|b| b.as_ref())), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -844,13 +1443,17 @@ impl SqliteStore {
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind_s, tags_json, score) = row?;
-            if !matches_kind_filter(&kind_s, kinds) || !matches_tags_filter(&tags_json, tags) {
+            let (id, _kind_s, tags_json, _raw) = row?;
+            if !matches_tags_filter(&tags_json, tags) {
                 continue;
             }
-            // Convert positive BM25 magnitude into bounded (0, 1] score.
-            let norm_score =
-                ((score.max(0.0) as f32) / (1.0 + score.max(0.0) as f32)).clamp(0.0, 1.0);
+            // bm25() returns a negative magnitude (better match = more negative).
+            // Feeding the raw corpus-dependent magnitude into the reranker lets a
+            // high-document-frequency token in one bank change another bank's
+            // scores, so rank position is used instead: rank 1 maps to 1.0 and
+            // later ranks decay toward 0.
+            let rank = out.len() + 1;
+            let norm_score = 1.0 / (1.0 + (rank as f32 - 1.0) * 0.15);
             out.push((id, norm_score));
             if out.len() >= limit {
                 break;
@@ -881,27 +1484,65 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
 
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, canonical_name FROM entities WHERE bank_id = ?1")?;
-        let entity_rows = stmt.query_map(params![bank_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-
         let mut entity_activation: HashMap<String, f32> = HashMap::new();
         let mut queue: VecDeque<(String, usize, f32)> = VecDeque::new();
 
-        for row in entity_rows {
-            let (eid, canon) = row?;
-            let exact = seed_canons.contains(&canon);
-            let partial = !exact
-                && seed_canons
-                    .iter()
-                    .any(|s| canon.contains(s.as_str()) || s.contains(canon.as_str()));
-            if exact || partial {
-                let score = if exact { 1.0 } else { 0.7 };
-                entity_activation.insert(eid.clone(), score);
-                queue.push_back((eid, 0, score));
+        // Exact canonical matches resolve through the bank index. The whole-word
+        // fallback (for seeds like "github actions" that only partially overlap an
+        // entity name) scans at most a few thousand rows and activates at most
+        // MAX_GRAPH_SEEDS entities, so hub names cannot fan the search out.
+        const MAX_GRAPH_SEEDS: usize = 25;
+        let seeds: Vec<&str> = seed_canons
+            .iter()
+            .take(MAX_GRAPH_SEEDS)
+            .map(|s| s.as_str())
+            .collect();
+        let placeholders = (2..2 + seeds.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let seed_sql = format!(
+            "SELECT id, canonical_name FROM entities WHERE bank_id = ?1 AND canonical_name IN ({placeholders})"
+        );
+        let mut seed_stmt = self.conn.prepare(&seed_sql)?;
+        let mut seed_bind: Vec<Box<dyn ToSql>> = vec![Box::new(bank_id.to_string())];
+        for s in &seeds {
+            seed_bind.push(Box::new(s.to_string()));
+        }
+        let exact_rows = seed_stmt.query_map(
+            params_from_iter(seed_bind.iter().map(|b| b.as_ref())),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        for row in exact_rows {
+            let (eid, _) = row?;
+            entity_activation.insert(eid.clone(), 1.0);
+            queue.push_back((eid, 0, 1.0));
+        }
+
+        if entity_activation.is_empty() {
+            let mut scan_stmt = self
+                .conn
+                .prepare("SELECT id, canonical_name FROM entities WHERE bank_id = ?1 LIMIT 5000")?;
+            let scan_rows = scan_stmt.query_map(params![bank_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in scan_rows {
+                let (eid, canon) = row?;
+                let canon_words: HashSet<&str> = canon.split_whitespace().collect();
+                let matched = seed_canons.iter().any(|s| {
+                    // Whole-word containment in either direction. Substring checks are
+                    // unsafe here: "service12" ⊂ "service123" would activate the wrong
+                    // entity, and hash-based token noise would spread activation.
+                    canon_words.contains(s.as_str())
+                        || s.split_whitespace().all(|w| canon_words.contains(w))
+                });
+                if matched {
+                    entity_activation.insert(eid.clone(), 0.7);
+                    queue.push_back((eid, 0, 0.7));
+                    if entity_activation.len() >= MAX_GRAPH_SEEDS {
+                        break;
+                    }
+                }
             }
         }
 
@@ -909,29 +1550,45 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
 
-        // Propagate activation across entity_links up to max_depth hops.
-        let mut link_stmt = self.conn.prepare(
-            r#"
-            SELECT source_entity_id, target_entity_id, weight
-            FROM entity_links
-            WHERE bank_id = ?1 AND (source_entity_id = ?2 OR target_entity_id = ?2)
-            "#,
+        // Propagate activation across entity_links up to max_depth hops. Two indexed
+        // seeks per node: an OR over both endpoints defeats index usage in SQLite.
+        // Hub entities (people mentioned in thousands of facts) are bounded by a
+        // per-node fan-out cap and a global expansion budget.
+        const MAX_FAN_OUT: usize = 32;
+        const MAX_EXPANSIONS: usize = 5_000;
+        let mut src_stmt = self.conn.prepare(
+            "SELECT target_entity_id, weight FROM entity_links WHERE bank_id = ?1 AND source_entity_id = ?2",
+        )?;
+        let mut tgt_stmt = self.conn.prepare(
+            "SELECT source_entity_id, weight FROM entity_links WHERE bank_id = ?1 AND target_entity_id = ?2",
         )?;
 
+        let mut expansions = 0usize;
         while let Some((eid, depth, act)) = queue.pop_front() {
             if depth >= max_depth {
                 continue;
             }
-            let links = link_stmt.query_map(params![bank_id, eid], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, f64>(2)?,
-                ))
+            expansions += 1;
+            if expansions > MAX_EXPANSIONS {
+                break;
+            }
+            let mut neighbors: Vec<(String, f64)> = Vec::new();
+            let src_rows = src_stmt.query_map(params![bank_id, eid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
             })?;
-            for link in links {
-                let (src, tgt, weight) = link?;
-                let neighbor = if src == eid { tgt } else { src };
+            for row in src_rows {
+                neighbors.push(row?);
+            }
+            let tgt_rows = tgt_stmt.query_map(params![bank_id, eid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            })?;
+            for row in tgt_rows {
+                neighbors.push(row?);
+            }
+            neighbors.sort_by(|a, b| b.1.total_cmp(&a.1));
+            neighbors.truncate(MAX_FAN_OUT);
+
+            for (neighbor, weight) in neighbors {
                 let next_act = act * 0.65 * (weight as f32).clamp(0.2, 1.5);
                 if next_act > 0.15 {
                     let prev = entity_activation.get(&neighbor).copied().unwrap_or(0.0);
@@ -943,30 +1600,43 @@ impl SqliteStore {
             }
         }
 
-        // Accumulate entity activation scores onto linked memories.
+        // Accumulate entity activation onto linked memories in batched IN queries,
+        // driven from memory_entities' entity index.
         let mut mem_scores: HashMap<String, f32> = HashMap::new();
-        let mut mem_stmt = self.conn.prepare(
-            r#"
-            SELECT m.id, m.kind, m.tags_json
-            FROM memory_entities me
-            JOIN memories m ON m.id = me.memory_id
-            WHERE me.entity_id = ?1 AND m.bank_id = ?2
-            "#,
-        )?;
-
-        for (eid, act) in entity_activation {
-            let mems = mem_stmt.query_map(params![eid, bank_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for m in mems {
-                let (mid, kind_s, tags_json) = m?;
+        let activated: Vec<&String> = entity_activation.keys().collect();
+        for chunk in activated.chunks(500) {
+            let placeholders = (2..2 + chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                r#"
+                SELECT me.entity_id, m.id, m.kind, m.tags_json
+                FROM memory_entities me
+                CROSS JOIN memories m ON m.id = me.memory_id
+                WHERE me.entity_id IN ({placeholders}) AND m.bank_id = ?1
+                "#
+            );
+            let mut bind: Vec<Box<dyn ToSql>> = vec![Box::new(bank_id.to_string())];
+            for eid in chunk {
+                bind.push(Box::new(eid.to_string()));
+            }
+            let mut mem_stmt = self.conn.prepare(&sql)?;
+            let rows =
+                mem_stmt.query_map(params_from_iter(bind.iter().map(|b| b.as_ref())), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+            for m in rows {
+                let (eid, mid, kind_s, tags_json) = m?;
                 if !matches_kind_filter(&kind_s, kinds) || !matches_tags_filter(&tags_json, tags) {
                     continue;
                 }
+                let act = entity_activation.get(&eid).copied().unwrap_or(0.0);
                 let entry = mem_scores.entry(mid).or_insert(0.0);
                 *entry += act;
             }
@@ -984,6 +1654,12 @@ impl SqliteStore {
     }
 
     /// Arm 4: Temporal Window & Recency Search.
+    ///
+    /// Bounded in SQL: with an explicit window only memories whose effective date
+    /// falls within the window widened by the score-decay reach (56 days, below
+    /// which `temporal_score` is 0 anyway) are read; without one, only the most
+    /// recent rows are fetched and scored. RFC 3339 UTC timestamps compare
+    /// lexicographically, so `COALESCE` date ranges are safe in SQL.
     pub fn search_temporal(
         &self,
         bank_id: &str,
@@ -993,10 +1669,54 @@ impl SqliteStore {
         tags: &[String],
         limit: usize,
     ) -> Result<Vec<(String, f32)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, kind, tags_json, occurred_start, occurred_end, mentioned_at FROM memories WHERE bank_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![bank_id], |r| {
+        // temporal_score >= 0.2 requires the memory to sit within 56 days of the
+        // window; anything further can never contribute, so don't read it.
+        const DECAY_REACH_DAYS: i64 = 56;
+        const RECENCY_FLOOR: f32 = 0.2;
+        // Recency floor of 0.2 corresponds to an age of 240 days at the 60-day
+        // half-life; older memories contribute almost nothing to the fusion.
+        const RECENCY_REACH_DAYS: i64 = 240;
+
+        let mut sql = String::from(
+            "SELECT id, kind, tags_json, occurred_start, occurred_end, mentioned_at
+             FROM memories WHERE bank_id = ?1",
+        );
+        let mut bind: Vec<Box<dyn ToSql>> = vec![Box::new(bank_id.to_string())];
+        if let Some(w) = window {
+            let lo = w
+                .start
+                .unwrap_or(anchor)
+                .checked_sub_signed(chrono::Duration::days(DECAY_REACH_DAYS))
+                .unwrap_or(anchor)
+                .to_rfc3339();
+            let hi = w
+                .end
+                .unwrap_or(anchor)
+                .checked_add_signed(chrono::Duration::days(DECAY_REACH_DAYS))
+                .unwrap_or(anchor)
+                .to_rfc3339();
+            sql.push_str(
+                " AND effective_at >= ?2
+                  AND COALESCE(occurred_start, occurred_end, mentioned_at) <= ?3",
+            );
+            bind.push(Box::new(lo));
+            bind.push(Box::new(hi));
+        } else {
+            let earliest = anchor
+                .checked_sub_signed(chrono::Duration::days(RECENCY_REACH_DAYS))
+                .unwrap_or(anchor)
+                .to_rfc3339();
+            sql.push_str(" AND effective_at >= ?2");
+            bind.push(Box::new(earliest));
+        }
+        bind.push(Box::new((limit * 3) as i64));
+        sql.push_str(&format!(
+            " ORDER BY effective_at DESC LIMIT ?{}",
+            bind.len()
+        ));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind.iter().map(|b| b.as_ref())), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1017,7 +1737,7 @@ impl SqliteStore {
             let oe = oe_s.as_deref().map(parse_dt).transpose()?;
             let ment = parse_dt(&ment_s)?;
             let score = temporal_score(os, oe, ment, window, anchor);
-            if window.is_none() || score >= 0.2 {
+            if window.is_none() || score >= RECENCY_FLOOR {
                 scored.push((id, score));
             }
         }
@@ -1050,7 +1770,7 @@ impl SqliteStore {
                 model.name,
                 model.source_query,
                 model.content,
-                model.kind,
+                model.kind.as_str(),
                 tags_json,
                 model.last_refreshed_at.to_rfc3339(),
                 model.created_at.to_rfc3339(),
@@ -1087,7 +1807,7 @@ impl SqliteStore {
             name,
             source_query,
             content,
-            kind,
+            kind_s,
             tags_json,
             refreshed_s,
             created_s,
@@ -1104,7 +1824,7 @@ impl SqliteStore {
             name,
             source_query,
             content,
-            kind,
+            kind: kind_s.parse().unwrap_or_default(),
             tags: serde_json::from_str(&tags_json)?,
             last_refreshed_at: parse_dt(&refreshed_s)?,
             created_at: parse_dt(&created_s)?,
@@ -1131,15 +1851,24 @@ impl SqliteStore {
 
         let mut out = Vec::new();
         for row in rows {
-            let (id, bank_id, name, source_query, content, kind, tags_json, refreshed_s, created_s) =
-                row?;
+            let (
+                id,
+                bank_id,
+                name,
+                source_query,
+                content,
+                kind_s,
+                tags_json,
+                refreshed_s,
+                created_s,
+            ) = row?;
             out.push(MentalModel {
                 id,
                 bank_id,
                 name,
                 source_query,
                 content,
-                kind,
+                kind: kind_s.parse().unwrap_or_default(),
                 tags: serde_json::from_str(&tags_json)?,
                 last_refreshed_at: parse_dt(&refreshed_s)?,
                 created_at: parse_dt(&created_s)?,
@@ -1205,21 +1934,49 @@ impl SqliteStore {
 
     pub fn export_bank(&self, bank_id: &str) -> Result<BankExport> {
         let bank = self.get_bank(bank_id)?;
-        let mut mem_stmt = self.conn.prepare(
-            r#"
-            SELECT id, bank_id, kind, content, context, occurred_start, occurred_end,
-                   mentioned_at, confidence, evidence_ids_json, tags_json, metadata_json,
-                   consolidated, created_at
-            FROM memories WHERE bank_id = ?1 ORDER BY created_at ASC
-            "#,
-        )?;
+        let mut mem_stmt = self.conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE bank_id = ?1 ORDER BY created_at ASC"
+        ))?;
         let mem_rows = mem_stmt.query_map(params![bank_id], row_to_memory_raw)?;
         let mut memories = Vec::new();
         for r in mem_rows {
             memories.push(r?.into_unit()?);
         }
 
-        let entities = self.list_entities(bank_id, 100_000)?;
+        let mut ent_stmt = self.conn.prepare(
+            "SELECT id, bank_id, name, canonical_name, entity_type, summary, mention_count, created_at, updated_at
+             FROM entities
+             WHERE bank_id = ?1
+             ORDER BY mention_count DESC, name ASC",
+        )?;
+        let ent_rows = ent_stmt.query_map(params![bank_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut entities = Vec::new();
+        for row in ent_rows {
+            let (id, bank_id, name, canonical_name, entity_type, summary, count, cr, up) = row?;
+            entities.push(Entity {
+                id,
+                bank_id,
+                name,
+                canonical_name,
+                entity_type,
+                summary,
+                mention_count: count.max(0) as u64,
+                created_at: parse_dt(&cr)?,
+                updated_at: parse_dt(&up)?,
+            });
+        }
 
         let mut link_stmt = self.conn.prepare(
             "SELECT id, bank_id, source_entity_id, target_entity_id, relation, memory_id, weight, created_at FROM entity_links WHERE bank_id = ?1",
@@ -1253,12 +2010,30 @@ impl SqliteStore {
 
         let mental_models = self.list_mental_models(bank_id)?;
 
+        let mut me_stmt = self.conn.prepare(
+            "SELECT memory_id, entity_id FROM memory_entities me
+             JOIN memories m ON m.id = me.memory_id
+             WHERE m.bank_id = ?1",
+        )?;
+        let me_rows = me_stmt.query_map(params![bank_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut memory_entities = Vec::new();
+        for row in me_rows {
+            let (memory_id, entity_id) = row?;
+            memory_entities.push(MemoryEntityLink {
+                memory_id,
+                entity_id,
+            });
+        }
+
         Ok(BankExport {
-            version: 1,
+            version: 2,
             exported_at: Utc::now(),
             bank,
             memories,
             entities,
+            memory_entities,
             links,
             mental_models,
         })
@@ -1280,6 +2055,7 @@ struct RawMemoryRow {
     metadata_json: String,
     consolidated: i64,
     created_at: String,
+    document_id: Option<String>,
 }
 
 impl RawMemoryRow {
@@ -1304,6 +2080,7 @@ impl RawMemoryRow {
             metadata,
             consolidated: self.consolidated != 0,
             created_at: parse_dt(&self.created_at)?,
+            document_id: self.document_id,
         })
     }
 }
@@ -1324,6 +2101,7 @@ fn row_to_memory_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMemoryRow> {
         metadata_json: r.get(11)?,
         consolidated: r.get(12)?,
         created_at: r.get(13)?,
+        document_id: r.get(14)?,
     })
 }
 
@@ -1403,7 +2181,7 @@ fn build_fts5_query(query: &str) -> String {
         terms.push(format!("\"{clean}\""));
         if clean.len() >= 7 {
             let stem_prefix: String = clean.chars().take(6).collect();
-            terms.push(format!("{stem_prefix}*"));
+            terms.push(format!("\"{stem_prefix}\"*"));
         }
     }
     terms.join(" OR ")

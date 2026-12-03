@@ -19,6 +19,13 @@ pub const PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Runs the blocking stdio MCP server until stdin closes.
 pub fn serve(engine: HindsightEngine) -> Result<()> {
+    serve_with_bank(engine, "default")
+}
+
+/// Runs the stdio MCP server, using `default_bank` when a tool call omits
+/// `bank`/`bank_id` — so the CLI `--bank` flag is honored instead of silently
+/// falling back to `"default"`.
+pub fn serve_with_bank(engine: HindsightEngine, default_bank: &str) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -26,7 +33,7 @@ pub fn serve(engine: HindsightEngine) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_line(&engine, &line) {
+        if let Some(response) = handle_line_with_bank(&engine, &line, default_bank) {
             writeln!(stdout, "{response}")?;
             stdout.flush()?;
         }
@@ -37,6 +44,15 @@ pub fn serve(engine: HindsightEngine) -> Result<()> {
 /// Handles a single JSON-RPC line and returns the serialized response, if any.
 /// Notifications and the `notifications/initialized` handshake produce `None`.
 pub fn handle_line(engine: &HindsightEngine, line: &str) -> Option<String> {
+    handle_line_with_bank(engine, line, "default")
+}
+
+/// Same as [`handle_line`], with a default bank for tools that omit one.
+pub fn handle_line_with_bank(
+    engine: &HindsightEngine,
+    line: &str,
+    default_bank: &str,
+) -> Option<String> {
     let message: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
@@ -59,7 +75,7 @@ pub fn handle_line(engine: &HindsightEngine, line: &str) -> Option<String> {
         return None;
     }
 
-    let response = match dispatch(engine, method, &params) {
+    let response = match dispatch_with_bank(engine, method, &params, default_bank) {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
         Err(message) => json!({
             "jsonrpc": "2.0",
@@ -76,6 +92,16 @@ pub fn dispatch(
     method: &str,
     params: &Value,
 ) -> std::result::Result<Value, String> {
+    dispatch_with_bank(engine, method, params, "default")
+}
+
+/// Same as [`dispatch`], with a default bank for tools that omit one.
+pub fn dispatch_with_bank(
+    engine: &HindsightEngine,
+    method: &str,
+    params: &Value,
+    default_bank: &str,
+) -> std::result::Result<Value, String> {
     match method {
         "initialize" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
@@ -87,19 +113,23 @@ pub fn dispatch(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
-        "tools/call" => call_tool(engine, params),
+        "tools/call" => call_tool(engine, params, default_bank),
         other => Err(format!("unknown method '{other}'")),
     }
 }
 
-fn call_tool(engine: &HindsightEngine, params: &Value) -> std::result::Result<Value, String> {
+fn call_tool(
+    engine: &HindsightEngine,
+    params: &Value,
+    default_bank: &str,
+) -> std::result::Result<Value, String> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| "missing tool name".to_string())?;
     let args = params.get("arguments").cloned().unwrap_or(Value::Null);
 
-    match execute_tool(engine, name, &args) {
+    match execute_tool(engine, name, &args, default_bank) {
         Ok(value) => Ok(tool_result(&value, false)),
         Err(message) => Ok(tool_result(&Value::String(message), true)),
     }
@@ -117,10 +147,11 @@ fn execute_tool(
     engine: &HindsightEngine,
     name: &str,
     args: &Value,
+    default_bank: &str,
 ) -> std::result::Result<Value, String> {
     match name {
         "hindsight_create_bank" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let disposition = Disposition::new(
                 arg_u8(args, "skepticism", 3),
                 arg_u8(args, "literalism", 3),
@@ -138,7 +169,7 @@ fn execute_tool(
         }
         "hindsight_list_banks" => to_value(engine.list_banks().map_err(err_string)?),
         "hindsight_retain" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let content = required_str(args, "content")?;
             let mut item = RetainItem::new(content);
             item.context = arg_str(args, "context");
@@ -167,7 +198,7 @@ fn execute_tool(
             }
         }
         "hindsight_recall" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let query = required_str(args, "query")?;
             let budget = match arg_str(args, "budget") {
                 Some(b) => b.parse::<RecallBudget>().map_err(err_string)?,
@@ -191,7 +222,7 @@ fn execute_tool(
             to_value(engine.recall(req).map_err(err_string)?)
         }
         "hindsight_reflect" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let query = required_str(args, "query")?;
             let budget = match arg_str(args, "budget") {
                 Some(b) => b.parse::<RecallBudget>().map_err(err_string)?,
@@ -208,20 +239,20 @@ fn execute_tool(
             to_value(engine.reflect(req).map_err(err_string)?)
         }
         "hindsight_consolidate" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             to_value(engine.consolidate(&bank).map_err(err_string)?)
         }
         "hindsight_stats" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             to_value(engine.stats(&bank).map_err(err_string)?)
         }
         "hindsight_entities" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let limit = arg_usize(args, "limit", 25);
             to_value(engine.list_entities(&bank, limit).map_err(err_string)?)
         }
         "hindsight_graph" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let entity = required_str(args, "entity")?;
             let depth = arg_usize(args, "depth", 2);
             let (seed, edges) = engine
@@ -242,7 +273,7 @@ fn execute_tool(
             to_value(payload)
         }
         "hindsight_create_mental_model" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let name = required_str(args, "name")?;
             let query = required_str(args, "query")?;
             let kind = arg_str(args, "kind").unwrap_or_else(|| "summary".to_string());
@@ -258,16 +289,16 @@ fn execute_tool(
             to_value(model)
         }
         "hindsight_list_mental_models" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             to_value(engine.list_mental_models(&bank).map_err(err_string)?)
         }
         "hindsight_get_mental_model" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let name = required_str(args, "name")?;
             to_value(engine.get_mental_model(&bank, &name).map_err(err_string)?)
         }
         "hindsight_refresh_mental_model" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let name = required_str(args, "name")?;
             to_value(
                 engine
@@ -276,7 +307,7 @@ fn execute_tool(
             )
         }
         "hindsight_delete_mental_model" => {
-            let bank = bank_arg(args);
+            let bank = bank_arg(args, default_bank);
             let name = required_str(args, "name")?;
             let deleted = engine
                 .delete_mental_model(&bank, &name)
@@ -458,10 +489,10 @@ fn tools() -> Vec<Value> {
     ]
 }
 
-fn bank_arg(args: &Value) -> String {
+fn bank_arg(args: &Value, default_bank: &str) -> String {
     arg_str(args, "bank_id")
         .or_else(|| arg_str(args, "bank"))
-        .unwrap_or_else(|| "default".to_string())
+        .unwrap_or_else(|| default_bank.to_string())
 }
 
 fn arg_str(args: &Value, key: &str) -> Option<String> {
@@ -584,5 +615,28 @@ mod tests {
         let out = handle_line(&engine, &recall.to_string()).unwrap();
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["result"]["isError"], false);
+    }
+
+    #[test]
+    fn tool_calls_honor_the_configured_default_bank() {
+        let engine = HindsightEngine::open_in_memory().unwrap();
+        let retain = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "hindsight_retain",
+                // No bank_id: the CLI --bank default must be used.
+                "arguments": {"content": "Alice deployed PostgreSQL to production."}
+            }
+        });
+        let out = handle_line_with_bank(&engine, &retain.to_string(), "cli-bank").unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["result"]["isError"], false);
+
+        let stats = engine.stats("cli-bank").unwrap();
+        assert_eq!(stats.world_count + stats.experience_count, 1);
+        // And nothing leaked into the fallback "default" bank.
+        assert!(engine.get_bank("default").is_err());
     }
 }

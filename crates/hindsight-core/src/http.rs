@@ -8,6 +8,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Hard cap on a request body. The engine stores text; nothing legitimate
+/// approaches this, and it stops a single connection from allocating without
+/// bound from an attacker-supplied `Content-Length`.
+const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// Cap on request-line + header bytes so a peer cannot stream headers forever.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Per-connection socket read/write timeout (mitigates slow-loris).
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -49,6 +59,8 @@ fn handle_connection(
     stream: TcpStream,
     engine: Arc<Mutex<HindsightEngine>>,
 ) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -60,6 +72,7 @@ fn handle_connection(
     let raw_path = parts.next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
+    let mut header_bytes = request_line.len();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -68,11 +81,23 @@ fn handle_connection(
         if line == "\r\n" || line == "\n" {
             break;
         }
+        header_bytes += line.len();
+        if header_bytes > MAX_HEADER_BYTES {
+            return write_response(stream, 400, &json!({"error": "request headers too large"}));
+        }
         if let Some((name, value)) = line.split_once(':')
             && name.eq_ignore_ascii_case("content-length")
         {
             content_length = value.trim().parse().unwrap_or(0);
         }
+    }
+
+    if content_length > MAX_BODY_BYTES {
+        return write_response(
+            stream,
+            413,
+            &json!({"error": "request body exceeds limit", "max_bytes": MAX_BODY_BYTES}),
+        );
     }
 
     let mut body = vec![0u8; content_length];
@@ -114,6 +139,7 @@ fn reason_phrase(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
+        413 => "Payload Too Large",
         405 => "Method Not Allowed",
         500 => "Internal Server Error",
         _ => "OK",

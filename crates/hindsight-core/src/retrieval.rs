@@ -38,13 +38,24 @@ pub fn execute_tempr_recall(
 
     // Arm 1: Dense Semantic Vector Similarity
     let query_vec = embedder.embed_one(&req.query)?;
-    let sem_hits = store.search_semantic(
+    let semantic = store.search_semantic(
         &req.bank_id,
         &query_vec,
+        embedder.name(),
         &req.kinds,
         &req.tags,
         candidate_limit,
     )?;
+    let sem_hits = semantic.hits;
+    let mut warnings = Vec::new();
+    if semantic.mismatched > 0 {
+        warnings.push(format!(
+            "{} memor{} in this bank were embedded with a different model or dimension than the current embedder ({}); re-run `reindex` to rebuild them.",
+            semantic.mismatched,
+            if semantic.mismatched == 1 { "y" } else { "ies" },
+            embedder.name()
+        ));
+    }
 
     // Arm 2: Sparse Keyword Search (FTS5 BM25)
     let bm25_hits = store.search_bm25(
@@ -216,6 +227,7 @@ pub fn execute_tempr_recall(
         memories: selected,
         total_tokens: used_tokens,
         temporal_window: effective_window,
+        warnings,
     })
 }
 
@@ -234,6 +246,10 @@ fn merge_temporal_windows(
     })
 }
 
+/// Picks mental models whose name or source query genuinely overlaps the query.
+/// Content tokens are excluded from the match so models do not surface for every
+/// question ("What is the capital of France?" used to pull in unrelated models via
+/// "what" and "is"), and a minimum content-bearing overlap is required.
 fn select_relevant_mental_models(
     store: &SqliteStore,
     bank_id: &str,
@@ -245,16 +261,19 @@ fn select_relevant_mental_models(
         return Ok(Vec::new());
     }
 
-    let q_tokens: HashSet<String> = tokenize_normalized(query).into_iter().collect();
+    let q_tokens = identity_words(query);
+    if q_tokens.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut scored: Vec<(f32, MentalModel)> = Vec::new();
 
     for mm in models {
         if !tags.is_empty() && !tags.iter().any(|t| mm.tags.contains(t)) {
             continue;
         }
-        let hay = format!("{} {} {}", mm.name, mm.source_query, mm.content);
-        let m_tokens: HashSet<String> = tokenize_normalized(&hay).into_iter().collect();
-        let overlap = q_tokens.intersection(&m_tokens).count();
+        let identity = format!("{} {}", mm.name, mm.source_query);
+        let identity_tokens = identity_words(&identity);
+        let overlap = q_tokens.intersection(&identity_tokens).count();
         if overlap > 0 {
             scored.push((overlap as f32 / q_tokens.len().max(1) as f32, mm));
         }
@@ -262,4 +281,74 @@ fn select_relevant_mental_models(
 
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     Ok(scored.into_iter().take(3).map(|(_, m)| m).collect())
+}
+
+/// Content-bearing identity tokens. Unlike `tokenize_normalized`, this splits on
+/// `_` and `-` too, so `billing_db` matches a `billing-db-overview` model, while
+/// common words are dropped so unrelated models do not surface for every question.
+fn identity_words(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() >= 2)
+        .filter(|t| !is_common_word(t))
+        .collect()
+}
+
+/// Content-bearing-word test shared with the provider's stopword list.
+fn is_common_word(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "a"
+            | "an"
+            | "and"
+            | "or"
+            | "but"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "do"
+            | "does"
+            | "did"
+            | "have"
+            | "has"
+            | "had"
+            | "will"
+            | "would"
+            | "can"
+            | "could"
+            | "should"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "for"
+            | "with"
+            | "from"
+            | "by"
+            | "as"
+            | "it"
+            | "its"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "there"
+            | "here"
+            | "what"
+            | "which"
+            | "who"
+            | "whom"
+            | "whose"
+            | "when"
+            | "where"
+            | "why"
+            | "how"
+            | "not"
+            | "no"
+    )
 }

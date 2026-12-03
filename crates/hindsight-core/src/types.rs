@@ -111,6 +111,10 @@ pub struct MemoryUnit {
     pub metadata: BTreeMap<String, serde_json::Value>,
     pub consolidated: bool,
     pub created_at: DateTime<Utc>,
+    /// Source document this fact was extracted from. Retaining the same
+    /// `document_id` again replaces its earlier facts instead of duplicating them.
+    #[serde(default)]
+    pub document_id: Option<String>,
 }
 
 impl MemoryUnit {
@@ -171,6 +175,50 @@ pub type GraphEdge = (Entity, String, Entity, String);
 /// Seed entity and its connected neighborhood edges.
 pub type EntityNeighborhood = (Entity, Vec<GraphEdge>);
 
+/// Kind of standing summary a [`MentalModel`] holds.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MentalModelKind {
+    /// A refreshed overview of a topic.
+    #[default]
+    Summary,
+    /// A recorded decision and its rationale.
+    Decision,
+    /// A standing instruction.
+    Directive,
+}
+
+impl MentalModelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Decision => "decision",
+            Self::Directive => "directive",
+        }
+    }
+}
+
+impl fmt::Display for MentalModelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MentalModelKind {
+    type Err = HindsightError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "summary" => Ok(Self::Summary),
+            "decision" => Ok(Self::Decision),
+            "directive" => Ok(Self::Directive),
+            other => Err(HindsightError::InvalidInput(format!(
+                "unknown mental model kind '{other}', expected summary, decision, or directive"
+            ))),
+        }
+    }
+}
+
 /// A high-level standing summary refreshed over a bank's memories.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MentalModel {
@@ -179,16 +227,11 @@ pub struct MentalModel {
     pub name: String,
     pub source_query: String,
     pub content: String,
-    /// `summary` (default), `decision`, or `directive`.
-    #[serde(default = "default_model_kind")]
-    pub kind: String,
+    #[serde(default)]
+    pub kind: MentalModelKind,
     pub tags: Vec<String>,
     pub last_refreshed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
-}
-
-fn default_model_kind() -> String {
-    "summary".to_string()
 }
 
 /// Input payload for `retain`.
@@ -200,6 +243,10 @@ pub struct RetainItem {
     pub kind_override: Option<MemoryKind>,
     pub tags: Vec<String>,
     pub metadata: BTreeMap<String, serde_json::Value>,
+    /// Retain everything in this call as one document; a later retain with the same
+    /// `document_id` replaces these facts.
+    #[serde(default)]
+    pub document_id: Option<String>,
 }
 
 impl RetainItem {
@@ -211,6 +258,7 @@ impl RetainItem {
             kind_override: None,
             tags: Vec::new(),
             metadata: BTreeMap::new(),
+            document_id: None,
         }
     }
 }
@@ -220,6 +268,12 @@ impl RetainItem {
 pub struct RetainResult {
     pub bank_id: String,
     pub memories_created: usize,
+    /// Facts dropped because byte-identical content already exists in this bank.
+    #[serde(default)]
+    pub memories_skipped: usize,
+    /// Facts removed because they belonged to an earlier retain of the same document.
+    #[serde(default)]
+    pub memories_replaced: usize,
     pub entities_linked: usize,
     pub links_created: usize,
     pub facts: Vec<MemoryUnit>,
@@ -339,6 +393,10 @@ pub struct RecallResult {
     pub memories: Vec<ScoredMemory>,
     pub total_tokens: usize,
     pub temporal_window: Option<TemporalWindow>,
+    /// Non-fatal problems noticed while answering, such as memories embedded by a
+    /// different model than the one now configured.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Parameters for `reflect`.
@@ -399,6 +457,13 @@ pub struct ConsolidateResult {
     pub facts_processed: usize,
     pub observations_created: usize,
     pub observations_updated: usize,
+    /// Facts that matched no other fact yet and stay unconsolidated until
+    /// corroborating evidence arrives.
+    #[serde(default)]
+    pub facts_deferred: usize,
+    /// Unconsolidated facts still in the bank after this run.
+    #[serde(default)]
+    pub unconsolidated_remaining: u64,
 }
 
 /// Aggregate counts for a memory bank.
@@ -414,6 +479,13 @@ pub struct BankStats {
     pub mental_model_count: u64,
 }
 
+/// Memory-to-entity membership, exported so a bank's graph survives a round trip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEntityLink {
+    pub memory_id: String,
+    pub entity_id: String,
+}
+
 /// Complete JSON export of a memory bank.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BankExport {
@@ -422,6 +494,8 @@ pub struct BankExport {
     pub bank: MemoryBank,
     pub memories: Vec<MemoryUnit>,
     pub entities: Vec<Entity>,
+    #[serde(default)]
+    pub memory_entities: Vec<MemoryEntityLink>,
     pub links: Vec<EntityLink>,
     pub mental_models: Vec<MentalModel>,
 }

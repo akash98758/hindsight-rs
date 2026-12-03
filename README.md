@@ -95,6 +95,18 @@ hindsight-rs -b eng mcp
 
 ---
 
+## Benchmarks
+
+Measured offline (`local-heuristic` provider, no API keys) throughput, latency,
+and retrieval quality up to 50,000 facts are in [BENCHMARKS.md](BENCHMARKS.md).
+Reproduce with:
+
+```sh
+cargo run --release --example bench -- --facts 5000 --json
+```
+
+---
+
 ## Optional OpenAI-Compatible Backend
 
 By default, `hindsight-rs` runs 100% locally with zero API keys. To enable LLM extraction, consolidation, reflection, and dense embeddings via an OpenAI-compatible endpoint:

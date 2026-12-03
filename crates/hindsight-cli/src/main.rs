@@ -690,7 +690,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Mcp => {
-            hindsight_core::mcp::serve(engine)?;
+            hindsight_core::mcp::serve_with_bank(engine, &cli.bank)?;
         }
     }
 

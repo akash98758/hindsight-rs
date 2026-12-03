@@ -3,7 +3,7 @@
 //! Provides a biomimetic long-term memory engine for AI agents with:
 //! - Isolated **Memory Banks** (`world`, `experience`, `observation`, `mental_models`)
 //! - **Retain**: fact decomposition, entity extraction, and graph link construction
-//! - **Recall (TEMPR)**: 4-way parallel retrieval (Semantic, BM25 FTS5, Entity Graph, Temporal)
+//! - **Recall (TEMPR)**: 4-way retrieval (Semantic, BM25 FTS5, Entity Graph, Temporal)
 //!   fused with Reciprocal Rank Fusion (RRF) and cross-feature reranking
 //! - **Consolidate**: synthesizes raw facts & experiences into observations
 //! - **Reflect**: hierarchical synthesis respecting CARA disposition parameters
@@ -26,7 +26,7 @@ pub use provider::{
 pub use store::SqliteStore;
 pub use types::{
     BankExport, BankStats, Citation, ConsolidateResult, Disposition, Entity, EntityLink,
-    EntityNeighborhood, GraphEdge, MemoryBank, MemoryKind, MemoryUnit, MentalModel, RecallBudget,
-    RecallRequest, RecallResult, ReflectRequest, ReflectResult, RetainItem, RetainResult,
-    RetrievalScores, ScoredMemory, TemporalWindow,
+    EntityNeighborhood, GraphEdge, MemoryBank, MemoryEntityLink, MemoryKind, MemoryUnit,
+    MentalModel, MentalModelKind, RecallBudget, RecallRequest, RecallResult, ReflectRequest,
+    ReflectResult, RetainItem, RetainResult, RetrievalScores, ScoredMemory, TemporalWindow,
 };

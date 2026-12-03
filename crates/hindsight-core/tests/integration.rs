@@ -1,7 +1,7 @@
 use chrono::{TimeZone, Utc};
 use hindsight_core::{
-    Disposition, HindsightEngine, MemoryKind, RecallBudget, RecallRequest, ReflectRequest,
-    RetainItem,
+    Disposition, HindsightEngine, MemoryKind, MentalModelKind, RecallBudget, RecallRequest,
+    ReflectRequest, RetainItem,
 };
 
 #[test]
@@ -74,7 +74,8 @@ fn full_retain_recall_consolidate_reflect_lifecycle() {
     assert_eq!(stats.world_count, 2);
     assert_eq!(stats.experience_count, 1);
     assert!(stats.observation_count >= 1);
-    assert_eq!(stats.unconsolidated_count, 0);
+    // Facts with no corroborating sibling are deferred, not silently retired.
+    assert_eq!(stats.unconsolidated_count, cons.facts_deferred as u64);
 
     // 6. Mental Model + Reflect
     let mm = engine
@@ -223,16 +224,16 @@ fn decision_mental_model_kind_is_persisted_and_reflected() {
             "decision",
         )
         .unwrap();
-    assert_eq!(created.kind, "decision");
+    assert_eq!(created.kind, MentalModelKind::Decision);
 
     let fetched = engine.get_mental_model("mm", "db-choice").unwrap();
-    assert_eq!(fetched.kind, "decision");
+    assert_eq!(fetched.kind, MentalModelKind::Decision);
     assert!(
         engine
             .list_mental_models("mm")
             .unwrap()
             .iter()
-            .any(|m| m.kind == "decision")
+            .any(|m| m.kind == MentalModelKind::Decision)
     );
 
     let reflected = engine

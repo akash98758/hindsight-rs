@@ -1,7 +1,31 @@
-use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, TimeZone, Utc};
+use std::sync::LazyLock;
+
+use chrono::{DateTime, Datelike, Days, Duration, Months, NaiveDate, TimeZone, Utc};
 use regex::Regex;
 
 use crate::types::TemporalWindow;
+
+static ISO_DATE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").unwrap());
+static ISO_YEAR_MONTH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{2})\b").unwrap());
+static RELATIVE_AGO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(\d+)\s+(day|days|week|weeks|month|months|year|years)\s+ago\b").unwrap()
+});
+/// Month names only count as temporal references when a temporal cue precedes them
+/// ("in March", "last March", "early May") or an explicit year follows ("March 2026").
+/// Without this guard, ordinary words such as "may" (modal verb) or "march" (verb)
+/// hijack every query that contains them.
+static MONTH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:(in|during|since|last|early|late|by)\s+)?(january|february|march|april|may|june|july|august|september|october|november|december)(?:\s+(\d{4}))?\b",
+    )
+    .unwrap()
+});
+static QUARTER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bq([1-4])\s+(\d{4})\b").unwrap());
+static STANDALONE_YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:in|during|since)\s+(20\d{2}|19\d{2})\b").unwrap());
 
 /// Extracts a temporal window `[start, end]` from natural language text or queries
 /// anchored at `anchor` (typically `Utc::now()` or the memory's `mentioned_at`).
@@ -9,8 +33,7 @@ pub fn extract_temporal_window(text: &str, anchor: DateTime<Utc>) -> Option<Temp
     let lower = text.to_ascii_lowercase();
 
     // 1. Explicit ISO date: YYYY-MM-DD
-    let iso_re = Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").ok()?;
-    if let Some(cap) = iso_re.captures(&lower)
+    if let Some(cap) = ISO_DATE_RE.captures(&lower)
         && let (Ok(y), Ok(m), Ok(d)) = (
             cap[1].parse::<i32>(),
             cap[2].parse::<u32>(),
@@ -22,32 +45,41 @@ pub fn extract_temporal_window(text: &str, anchor: DateTime<Utc>) -> Option<Temp
     }
 
     // 2. Explicit YYYY-MM
-    let ym_re = Regex::new(r"\b(\d{4})-(\d{2})\b").ok()?;
-    if let Some(cap) = ym_re.captures(&lower)
+    if let Some(cap) = ISO_YEAR_MONTH_RE.captures(&lower)
         && let (Ok(y), Ok(m)) = (cap[1].parse::<i32>(), cap[2].parse::<u32>())
         && let Some(start_date) = NaiveDate::from_ymd_opt(y, m, 1)
     {
         return Some(month_window(start_date, cap[0].to_string()));
     }
 
-    // 3. Relative N days/weeks/months/years ago
-    let rel_re =
-        Regex::new(r"\b(\d+)\s+(day|days|week|weeks|month|months|year|years)\s+ago\b").ok()?;
-    if let Some(cap) = rel_re.captures(&lower)
-        && let Ok(n) = cap[1].parse::<i64>()
+    // 3. Relative N days/weeks/months/years ago. All arithmetic is checked: a
+    // query like "999999999999 days ago" must yield no window, not panic the
+    // process (chrono's Sub panics on out-of-range results).
+    if let Some(cap) = RELATIVE_AGO_RE.captures(&lower)
+        && let Ok(n) = cap[1].parse::<u64>()
     {
         let unit = &cap[2];
+        let anchor_naive = anchor.naive_utc();
+        // Subtract on NaiveDateTime: `Days`/`checked_sub_days` have no
+        // TimeDelta ceiling, so "999999999999 days ago" returns None instead of
+        // panicking inside `Duration::seconds`.
         let target = match unit {
-            "day" | "days" => anchor - Duration::days(n),
-            "week" | "weeks" => anchor - Duration::weeks(n),
-            "month" | "months" => anchor
-                .checked_sub_months(Months::new(n.max(0) as u32))
-                .unwrap_or(anchor),
-            "year" | "years" => anchor
-                .checked_sub_months(Months::new((n.max(0) * 12) as u32))
-                .unwrap_or(anchor),
-            _ => anchor,
+            "day" | "days" => anchor_naive.checked_sub_days(Days::new(n)),
+            "week" | "weeks" => n
+                .checked_mul(7)
+                .and_then(|d| anchor_naive.checked_sub_days(Days::new(d))),
+            "month" | "months" => u32::try_from(n)
+                .ok()
+                .and_then(|m| anchor.checked_sub_months(Months::new(m)))
+                .map(|dt| dt.naive_utc()),
+            "year" | "years" => n
+                .checked_mul(12)
+                .and_then(|m| u32::try_from(m).ok())
+                .and_then(|m| anchor.checked_sub_months(Months::new(m)))
+                .map(|dt| dt.naive_utc()),
+            _ => Some(anchor_naive),
         };
+        let target = Utc.from_utc_datetime(&target?);
         let half_span = match unit {
             "day" | "days" => Duration::hours(12),
             "week" | "weeks" => Duration::days(3),
@@ -55,8 +87,8 @@ pub fn extract_temporal_window(text: &str, anchor: DateTime<Utc>) -> Option<Temp
             _ => Duration::days(180),
         };
         return Some(TemporalWindow {
-            start: Some(target - half_span),
-            end: Some(target + half_span),
+            start: target.checked_sub_signed(half_span),
+            end: target.checked_add_signed(half_span),
             matched_phrase: Some(cap[0].to_string()),
         });
     }
@@ -106,28 +138,31 @@ pub fn extract_temporal_window(text: &str, anchor: DateTime<Utc>) -> Option<Temp
         return Some(year_window(anchor_date.year(), "this year".into()));
     }
 
-    // 5. Named month optionally with year ("last March", "in March 2025", "March 2026")
-    let month_re = Regex::new(
-        r"\b(?:(last|in)\s+)?(january|february|march|april|may|june|july|august|september|october|november|december)(?:\s+(\d{4}))?\b",
-    )
-    .ok()?;
-    if let Some(cap) = month_re.captures(&lower) {
-        let month = parse_month_name(&cap[2])?;
-        let year = if let Some(y_match) = cap.get(3) {
-            y_match.as_str().parse::<i32>().ok()?
-        } else if cap.get(1).is_some_and(|m| m.as_str() == "last") || month > anchor_date.month() {
-            anchor_date.year() - 1
-        } else {
-            anchor_date.year()
-        };
-        if let Some(start_date) = NaiveDate::from_ymd_opt(year, month, 1) {
-            return Some(month_window(start_date, cap[0].to_string()));
+    // 5. Named month, only with a temporal cue or an explicit year (see MONTH_RE).
+    if let Some(cap) = MONTH_RE.captures(&lower) {
+        let has_cue = cap.get(1).is_some();
+        let has_year = cap.get(3).is_some();
+        let parsed_month = parse_month_name(&cap[2]);
+        if (has_cue || has_year)
+            && let Some(month) = parsed_month
+        {
+            let year = if let Some(y_match) = cap.get(3) {
+                y_match.as_str().parse::<i32>().ok()?
+            } else if cap.get(1).is_some_and(|m| m.as_str() == "last")
+                || month > anchor_date.month()
+            {
+                anchor_date.year() - 1
+            } else {
+                anchor_date.year()
+            };
+            if let Some(start_date) = NaiveDate::from_ymd_opt(year, month, 1) {
+                return Some(month_window(start_date, cap[0].to_string()));
+            }
         }
     }
 
     // 6. Quarter ("Q1 2026", "Q4 2025")
-    let q_re = Regex::new(r"\bq([1-4])\s+(\d{4})\b").ok()?;
-    if let Some(cap) = q_re.captures(&lower)
+    if let Some(cap) = QUARTER_RE.captures(&lower)
         && let (Ok(q), Ok(y)) = (cap[1].parse::<u32>(), cap[2].parse::<i32>())
     {
         let start_month = (q - 1) * 3 + 1;
@@ -141,8 +176,7 @@ pub fn extract_temporal_window(text: &str, anchor: DateTime<Utc>) -> Option<Temp
     }
 
     // 7. Standalone year ("in 2025")
-    let year_re = Regex::new(r"\b(?:in|during|since)\s+(20\d{2}|19\d{2})\b").ok()?;
-    if let Some(cap) = year_re.captures(&lower)
+    if let Some(cap) = STANDALONE_YEAR_RE.captures(&lower)
         && let Ok(y) = cap[1].parse::<i32>()
     {
         return Some(year_window(y, cap[0].to_string()));
@@ -283,5 +317,32 @@ mod tests {
             1.0
         );
         assert!(temporal_score(Some(outside), None, outside, Some(&w), anchor) < 0.5);
+    }
+
+    #[test]
+    fn bare_month_words_do_not_trigger_windows() {
+        let anchor = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+
+        // "may" as modal verb and "march" as verb must not become month windows.
+        assert!(extract_temporal_window("What may cause the outage?", anchor).is_none());
+        assert!(extract_temporal_window("How should the team march forward?", anchor).is_none());
+        assert!(extract_temporal_window("I may reorganize the storage layout", anchor).is_none());
+    }
+
+    #[test]
+    fn cued_or_dated_months_still_parse() {
+        let anchor = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+
+        let w1 = extract_temporal_window("deployments in March 2026", anchor).unwrap();
+        assert_eq!(w1.matched_phrase.as_deref(), Some("in march 2026"));
+        assert_eq!(w1.start.unwrap().date_naive().to_string(), "2026-03-01");
+
+        // "last March" from December anchors to the previous year's March.
+        let w2 = extract_temporal_window("the incident last March", anchor).unwrap();
+        assert_eq!(w2.start.unwrap().date_naive().to_string(), "2025-03-01");
+
+        // Explicit year without a cue still counts.
+        let w3 = extract_temporal_window("our March 2026 roadmap", anchor).unwrap();
+        assert_eq!(w3.start.unwrap().date_naive().to_string(), "2026-03-01");
     }
 }
