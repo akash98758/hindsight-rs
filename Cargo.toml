@@ -8,10 +8,11 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/akash98758/hindsight-rs"
-keywords = ["ai-agent", "memory", "rag", "sqlite", "knowledge-graph"]
-categories = ["command-line-utilities", "database", "science"]
+keywords = ["ai-agents", "memory", "rag", "sqlite", "mcp"]
+categories = ["command-line-utilities", "database", "database-implementations", "science"]
 
 [profile.release]
 opt-level = 3

@@ -1,16 +1,63 @@
-# hindsight-rs
+# hindsight-rs — local-first long-term memory for AI agents (Rust, SQLite, MCP)
 
 [![CI](https://github.com/akash98758/hindsight-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/akash98758/hindsight-rs/actions/workflows/ci.yml)
 [![Release](https://github.com/akash98758/hindsight-rs/actions/workflows/release.yml/badge.svg)](https://github.com/akash98758/hindsight-rs/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 2024](https://img.shields.io/badge/rust-2024-orange.svg)](https://www.rust-lang.org)
+[![MCP](https://img.shields.io/badge/MCP-stdio-6f42c1.svg)](https://modelcontextprotocol.io)
+[![Offline-first](https://img.shields.io/badge/offline--first-yes-2ea44f.svg)](#why-hindsight-rs)
 
-A fast, single-binary, local-first Rust alternative to [Vectorize Hindsight](https://github.com/vectorize-io/hindsight) — biomimetic long-term memory for AI agents built around **Retain**, **Recall (TEMPR + RRF)**, **Consolidate**, **Mental Models**, and **Reflect (CARA Disposition)**.
+**hindsight-rs** is a fast, single-binary, local-first **long-term memory engine for AI agents**, written in Rust. It gives LLM agents persistent memory — **Retain**, **Recall** (TEMPR: dense vectors + BM25 + entity graph + temporal, fused with RRF), **Consolidate**, **Mental Models**, and **Reflect** — backed by **one SQLite file**, with **REST** and **MCP** interfaces. No Python, no Postgres, no external vector database, and no API keys required.
 
-> The installed binary is named **`hindsight-rs`** (not `hindsight`) so it can coexist with the official Hindsight CLI. See [docs/COMPARISON.md](docs/COMPARISON.md) for a feature-by-feature comparison.
+> This is a Rust memory *engine*, not a thin client. The CLI, library, REST server, and MCP server all run in one process over the same database. The binary installs as **`hindsight-rs`** so it can coexist with the official Hindsight CLI. See [docs/COMPARISON.md](docs/COMPARISON.md) for a feature-by-feature comparison with [Vectorize Hindsight](https://github.com/vectorize-io/hindsight).
 
----
+## Table of contents
 
-## One-Line Installation
+- [Why hindsight-rs?](#why-hindsight-rs)
+- [Features](#features)
+- [Install](#install)
+- [Quickstart](#quickstart)
+- [CLI reference](#cli-reference)
+- [How retrieval works (TEMPR + RRF)](#how-retrieval-works-tempr--rrf)
+- [Architecture](#architecture)
+- [REST API](#rest-api)
+- [MCP server](#mcp-server)
+- [Benchmarks](#benchmarks)
+- [Optional OpenAI-compatible backend](#optional-openai-compatible-backend)
+- [Comparison](#comparison)
+- [Use cases](#use-cases)
+- [FAQ](#faq)
+- [Roadmap](#roadmap)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Why hindsight-rs?
+
+- **Single binary, single file.** `hindsight-rs` plus one SQLite database. No Python runtime, Postgres, pgvector, Docker, or background worker to operate.
+- **Works fully offline.** Deterministic hash embeddings and heuristic extraction run with zero API keys. Switch to any OpenAI-compatible endpoint when you want model-quality extraction and dense embeddings.
+- **Agent-native memory model.** Separate `world` facts, first-person `experience` records, consolidated `observation` beliefs, and standing `mental_models` (`summary` / `decision` / `directive`).
+- **Hybrid retrieval that actually fuses.** Dense semantic search, SQLite FTS5 BM25, multi-hop entity-graph spreading activation, and temporal window/recency, merged with Reciprocal Rank Fusion and reranked inside a token budget.
+- **Consolidation, not duplication.** Related facts refine an existing observation and grow `proof_count` instead of piling up near-duplicates.
+- **Drop-in for agent tooling.** JSON CLI output, a local REST API, and an MCP stdio server for Claude Desktop, Cursor, and any MCP client.
+- **Fast and small.** ~158 ms p50 recall over 50,000 facts in the offline benchmark, with a ~187 MB database. See [BENCHMARKS.md](BENCHMARKS.md).
+
+## Features
+
+| Capability | What you get |
+|---|---|
+| Memory banks | Isolated stores with a `mission` and CARA disposition (`skepticism`, `literalism`, `empathy`, 1-5) |
+| Memory kinds | `world` facts, `experience` records, consolidated `observation` beliefs, and `mental_models` |
+| Retrieval | TEMPR 4-way: dense semantic, FTS5 BM25 (`porter unicode61`), entity-graph spreading activation, temporal window/recency |
+| Fusion | Reciprocal Rank Fusion (`k = 60`) plus cross-feature reranking under a token budget (`low` / `mid` / `high`) |
+| Consolidation | Refine-not-replace observations with `proof_count` and evidence quotes; one-shot, on-write, or `--watch` |
+| Mental models | Standing `summary` / `decision` / `directive` models, refreshable and citation-backed |
+| Reflect | Disposition-aware synthesis with citations |
+| Providers | Offline `LocalHashEmbedder` + `HeuristicLlm`, or `OpenAiEmbedder` + `OpenAiLlm` via any OpenAI-compatible API |
+| Interfaces | CLI, embeddable Rust library, embedded REST server, MCP stdio JSON-RPC |
+| Storage | SQLite WAL, FTS5, packed `f32` vectors, entity nodes, and typed `entity_links` |
+| Import/export | Full bank snapshots as JSON, including memories, entities, and graph links |
+
+## Install
 
 ### macOS & Linux
 
@@ -36,12 +83,12 @@ cargo install --git https://github.com/akash98758/hindsight-rs hindsight-cli --l
 cargo install --path crates/hindsight-cli --locked
 ```
 
+Prebuilt archives are published for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`), with a `checksums.txt`. The installers verify the SHA-256 checksum when `sha256sum`/`shasum` is available.
+
 > **Installer options:**
 > - `HINDSIGHT_VERSION=v0.2.0` — pin a specific release tag (default: `latest`)
-> - `HINDSIGHT_INSTALL_DIR=/custom/bin` — override binary install directory
+> - `HINDSIGHT_INSTALL_DIR=/custom/bin` — override the binary install directory
 > - `HINDSIGHT_FROM_SOURCE=1` — build from source via `cargo install` (`install.sh`)
-
----
 
 ## Quickstart
 
@@ -79,61 +126,55 @@ hindsight-rs -b eng serve --host 127.0.0.1 --port 8080
 hindsight-rs -b eng mcp
 ```
 
----
+## CLI reference
+
+| Command | Purpose |
+|---|---|
+| `bank create \| list \| show \| delete` | Manage isolated memory banks |
+| `retain` | Ingest text: decompose into facts, extract entities, build graph links, embed |
+| `recall` | TEMPR retrieval with optional `--explain` per-arm scores |
+| `reflect` | Disposition-aware answer with citations |
+| `consolidate` | Turn raw facts into observations (`--watch` to poll) |
+| `model create \| list \| show \| refresh \| delete` | Standing mental models |
+| `entities` | List discovered entities |
+| `graph` | Inspect the entity graph |
+| `stats` | Counts and bank statistics |
+| `export \| import` | JSON bank snapshots |
+| `serve` | Embedded REST API server |
+| `mcp` | MCP stdio JSON-RPC server |
+
+Global flags include `--db`, `--bank` / `-b`, `--json`, and `--provider` (`auto`, `local`, `openai`).
+
+## How retrieval works (TEMPR + RRF)
+
+1. **Semantic** — cosine similarity over packed embeddings (offline 384-d feature hashing, or OpenAI embeddings).
+2. **Keyword** — BM25 over SQLite FTS5 with the `porter unicode61` tokenizer.
+3. **Graph** — entity seeds and multi-hop spreading activation over `entity_links`.
+4. **Temporal** — explicit time-window filtering, plus recency decay when no window is given.
+
+The four ranked lists are fused with **Reciprocal Rank Fusion** (`k = 60`), reranked with cross-feature signals (arm agreement, kind, confidence), and packed into the requested token budget. `recall --explain` prints per-arm scores for debugging.
 
 ## Architecture
 
-- **`crates/hindsight-core`** — Embeddable Rust library:
-  - **Memory Banks**: Isolated containers with a `mission` and CARA disposition (`skepticism`, `literalism`, `empathy`).
-  - **Logical Memory Networks**: Separates objective `world` facts, first-person `experience` records, consolidated `observation` beliefs, and standing `mental_models` (kind `summary` / `decision` / `directive`).
-  - **SQLite Storage (`SqliteStore`)**: Single-file WAL-mode SQLite database with `FTS5` (`porter unicode61`) BM25 index, packed `f32` vector embeddings, entity nodes, and `entity_links` graph edges.
-  - **TEMPR 4-Way Retrieval + RRF**: Executes dense semantic search, FTS5 BM25 keyword search, multi-hop entity-graph spreading activation, and temporal window/recency ranking, fused with Reciprocal Rank Fusion ($k = 60$) and cross-feature reranking within a token budget.
-  - **Consolidation (refine-not-replace)**: Groups related facts by topic/entity, tracks `proof_count` and `evidence_quotes`, and refines an existing observation instead of duplicating it.
-  - **Offline & API Providers**: Runs completely offline out of the box (`LocalHashEmbedder` + `HeuristicLlm`) or with any OpenAI-compatible API (`OpenAiEmbedder` + `OpenAiLlm`).
-  - **Embedded Interfaces**: The same engine is exposed through `http` (REST) and `mcp` (stdio JSON-RPC) modules, so no separate server is required.
-- **`crates/hindsight-cli`** — `hindsight-rs` CLI binary (`bank`, `retain`, `recall`, `reflect`, `consolidate`, `model`, `entities`, `graph`, `stats`, `export`, `import`, `serve`, `mcp`).
+- **`crates/hindsight-core`** — embeddable Rust library:
+  - **Memory banks**: isolated containers with a `mission` and CARA disposition.
+  - **Logical memory networks**: `world` facts, `experience` records, consolidated `observation` beliefs, and `mental_models`.
+  - **SQLite storage (`SqliteStore`)**: single-file WAL database with an FTS5 BM25 index, packed `f32` vectors, entity nodes, and `entity_links` graph edges.
+  - **TEMPR retrieval**: four arms fused with RRF and cross-feature reranking inside a token budget.
+  - **Consolidation**: groups related facts, tracks `proof_count` and evidence quotes, and refines observations instead of duplicating them.
+  - **Providers**: offline `LocalHashEmbedder` + `HeuristicLlm`, or any OpenAI-compatible API.
+  - **Embedded interfaces**: `http` (REST) and `mcp` (stdio JSON-RPC) modules, so no separate server is required.
+- **`crates/hindsight-cli`** — the `hindsight-rs` binary (`bank`, `retain`, `recall`, `reflect`, `consolidate`, `model`, `entities`, `graph`, `stats`, `export`, `import`, `serve`, `mcp`).
 
----
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data model, write path, retrieval pipeline, and performance design.
 
-## Benchmarks
+## REST API
 
-Measured offline (`local-heuristic` provider, no API keys) throughput, latency,
-and retrieval quality up to 50,000 facts are in [BENCHMARKS.md](BENCHMARKS.md).
-Reproduce with:
-
-```sh
-cargo run --release --example bench -- --facts 5000 --json
-```
-
----
-
-## Optional OpenAI-Compatible Backend
-
-By default, `hindsight-rs` runs 100% locally with zero API keys. To enable LLM extraction, consolidation, reflection, and dense embeddings via an OpenAI-compatible endpoint:
-
-```sh
-export HINDSIGHT_API_KEY="sk-..."
-# Optional overrides:
-# export HINDSIGHT_BASE_URL="https://api.openai.com/v1"
-# export HINDSIGHT_LLM_MODEL="gpt-4o-mini"
-# export HINDSIGHT_EMBED_MODEL="text-embedding-3-small"
-
-hindsight-rs --provider openai -b eng reflect "Summarize recent database incidents"
-```
-
----
-
-## REST API & MCP
-
-Both interfaces use the same embedded engine and SQLite file as the CLI. No Python, no separate service, no extra ports unless you start the server.
-
-### REST (`hindsight-rs serve`)
+Both interfaces use the same embedded engine and SQLite file as the CLI. No Python, no separate service, and no extra ports unless you start the server.
 
 ```sh
 hindsight-rs -b eng serve --host 127.0.0.1 --port 8080
 ```
-
-JSON routes:
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -168,7 +209,7 @@ curl -s http://127.0.0.1:8080/banks/eng/recall \
   -d '{"query":"PostgreSQL deployment"}'
 ```
 
-### MCP (`hindsight-rs mcp`)
+## MCP server
 
 Newline-delimited JSON-RPC 2.0 over stdio (protocol `2024-11-05`). Tools:
 
@@ -187,20 +228,110 @@ Example client config (Claude Desktop / Cursor / any MCP client):
 }
 ```
 
----
+## Benchmarks
 
-## Publishing Releases on GitHub
+Measured offline (`local-heuristic` provider, no API keys) throughput, latency, and retrieval quality up to 50,000 facts are in [BENCHMARKS.md](BENCHMARKS.md).
 
-1. Replace `akash98758` in `Cargo.toml`, `install.sh`, `install.ps1`, and `README.md` with your GitHub username or organization.
-2. Push to GitHub and tag a release:
-   ```sh
-   git init
-   git add .
-   git commit -m "Initial release of hindsight-rs"
-   git branch -M main
-   git remote add origin https://github.com/akash98758/hindsight-rs.git
-   git push -u origin main
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-3. GitHub Actions ([release.yml](.github/workflows/release.yml)) automatically builds binaries for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`), generates `checksums.txt`, and publishes the GitHub Release used by the one-line installers.
+| Metric (p50) | Result |
+|---|---:|
+| Recall, 10,000 facts | 33.6 ms |
+| Recall, 50,000 facts | 158 ms |
+| Reflect, 50,000 facts | 175 ms |
+| Seed throughput, 50,000 facts | 1,766 facts/s |
+
+Reproduce with:
+
+```sh
+cargo run --release --example bench -- --facts 5000 --json
+```
+
+## Optional OpenAI-compatible backend
+
+By default, `hindsight-rs` runs 100% locally with zero API keys. To enable LLM extraction, consolidation, reflection, and dense embeddings via an OpenAI-compatible endpoint:
+
+```sh
+export HINDSIGHT_API_KEY="sk-..."
+# Optional overrides:
+# export HINDSIGHT_BASE_URL="https://api.openai.com/v1"
+# export HINDSIGHT_LLM_MODEL="gpt-4o-mini"
+# export HINDSIGHT_EMBED_MODEL="text-embedding-3-small"
+
+hindsight-rs --provider openai -b eng reflect "Summarize recent database incidents"
+```
+
+Only `HINDSIGHT_*` variables are used for provider selection; a generic `OPENAI_API_KEY` is not picked up implicitly.
+
+## Comparison
+
+| | Official Hindsight | hindsight-rs |
+|---|---|---|
+| What it is | Production memory platform | Local-first, embeddable memory engine |
+| Core language | Python (API/worker) | Rust 2024 |
+| Deployment | Server + worker + Postgres + UI | One binary + one SQLite file |
+| Retrieval | SOTA models (embeddings + cross-encoder + LLM extraction) | Heuristic offline by default; OpenAI-compatible opt-in |
+| Ecosystem | REST, MCP, SDKs, Helm, Cloud | CLI + Rust library + embedded REST/MCP |
+| Best for | Multi-tenant services, teams, production | Single-process agents, CLIs, edge/offline, prototyping |
+
+Full breakdown: [docs/COMPARISON.md](docs/COMPARISON.md).
+
+## Use cases
+
+- **Long-running coding agents** — give Claude Desktop, Cursor, or a custom MCP client durable project memory.
+- **CLI copilots and terminal agents** — one binary, JSON in/out, no service to operate.
+- **Offline and edge assistants** — full retrieval without network access or API keys.
+- **RAG with structure** — facts, experiences, observations, and entities instead of raw chunks.
+- **Retrieval research** — compare semantic, BM25, graph, and temporal signals with `--explain`.
+
+## FAQ
+
+**Is hindsight-rs a Rust alternative to Vectorize Hindsight?**
+It implements the same Retain / Recall (TEMPR) / Consolidate / Reflect model as a local-first Rust engine. See [docs/COMPARISON.md](docs/COMPARISON.md) for differences.
+
+**Do I need an API key or internet access?**
+No. The default `local-heuristic` provider runs offline. An OpenAI-compatible backend is optional.
+
+**How is this different from a vector database?**
+A vector database stores embeddings. hindsight-rs also models memory kinds, entity graphs, temporal validity, consolidation, and mental models, then fuses four retrieval arms with RRF.
+
+**Can I use it with Claude Desktop or Cursor?**
+Yes. Run `hindsight-rs mcp` and register it as an MCP stdio server.
+
+**Does it work on Windows, macOS, and Linux?**
+Yes. Prebuilt binaries cover Linux (x86_64, aarch64), macOS (x86_64, aarch64), and Windows (x86_64); `cargo install` works anywhere Rust does.
+
+**How does consolidation avoid duplicates?**
+Observations are refined in place: related facts increase `proof_count` and update evidence instead of creating a new near-duplicate.
+
+**Is there a hosted or multi-tenant version?**
+No. This project is intentionally a single-process, local-first engine without auth or a control plane.
+
+**What is TEMPR?**
+A four-arm retrieval strategy: semantic, keyword (BM25), entity graph, and temporal, fused with Reciprocal Rank Fusion.
+
+**Can I embed it in my Rust application?**
+Yes. Use `hindsight-core` directly; the CLI, REST, and MCP servers are thin wrappers over the same engine.
+
+## Roadmap
+
+- Authentication for the REST and MCP servers
+- Background consolidation worker
+- ONNX / local embedding models
+- Upstream-compatible HTTP API
+- Ollama provider
+- Larger public retrieval-quality benchmarks
+
+## Contributing
+
+Issues and pull requests are welcome. Before sending a PR:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for details. For security reports, see [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE).

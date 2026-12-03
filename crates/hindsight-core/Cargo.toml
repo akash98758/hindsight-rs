@@ -2,11 +2,13 @@
 name = "hindsight-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/hindsight-core"
 keywords.workspace = true
 categories.workspace = true
-description = "Core library for hindsight-rs: biomimetic agent memory with TEMPR retrieval, entity graphs, consolidation, and reflection"
+description = "Local-first long-term memory for AI agents: TEMPR retrieval (vector + BM25 + knowledge graph + temporal), SQLite storage, consolidation, and mental models"
 
 [dependencies]
 chrono.workspace = true

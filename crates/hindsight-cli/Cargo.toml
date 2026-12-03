@@ -2,11 +2,13 @@
 name = "hindsight-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/hindsight-cli"
 keywords.workspace = true
 categories.workspace = true
-description = "CLI for hindsight-rs: local-first biomimetic long-term memory for AI agents"
+description = "CLI for hindsight-rs: local-first long-term memory for AI agents with retain, recall (TEMPR), consolidate, reflect, REST, and MCP over one SQLite file"
 
 [[bin]]
 name = "hindsight-rs"
