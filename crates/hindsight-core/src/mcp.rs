@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use crate::types::{
 
 /// MCP protocol revision advertised during `initialize`.
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
 /// Runs the blocking stdio MCP server until stdin closes.
 pub fn serve(engine: HindsightEngine) -> Result<()> {
@@ -75,15 +77,32 @@ pub fn handle_line_with_bank(
         return None;
     }
 
-    let response = match dispatch_with_bank(engine, method, &params, default_bank) {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err(message) => json!({
+    let response = match catch_unwind(AssertUnwindSafe(|| {
+        dispatch_with_bank(engine, method, &params, default_bank)
+    })) {
+        Ok(Ok(result)) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Ok(Err(message)) => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": {"code": -32603, "message": message},
+            "error": {"code": rpc_error_code(&message), "message": message},
+        }),
+        Err(_) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32603, "message": "internal error"},
         }),
     };
     Some(response.to_string())
+}
+
+fn rpc_error_code(message: &str) -> i64 {
+    if message.starts_with("unknown method") {
+        -32601
+    } else if message.starts_with("missing tool name") {
+        -32602
+    } else {
+        -32603
+    }
 }
 
 /// Pure JSON-RPC method dispatcher (used by the server and by tests).
@@ -104,7 +123,7 @@ pub fn dispatch_with_bank(
 ) -> std::result::Result<Value, String> {
     match method {
         "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": negotiated_protocol_version(params),
             "capabilities": {"tools": {}},
             "serverInfo": {
                 "name": "hindsight-rs",
@@ -116,6 +135,18 @@ pub fn dispatch_with_bank(
         "tools/call" => call_tool(engine, params, default_bank),
         other => Err(format!("unknown method '{other}'")),
     }
+}
+
+fn negotiated_protocol_version(params: &Value) -> &'static str {
+    let requested = params.get("protocolVersion").and_then(Value::as_str);
+    requested
+        .and_then(|version| {
+            SUPPORTED_PROTOCOL_VERSIONS
+                .iter()
+                .copied()
+                .find(|v| *v == version)
+        })
+        .unwrap_or(PROTOCOL_VERSION)
 }
 
 fn call_tool(
@@ -319,7 +350,7 @@ fn execute_tool(
 }
 
 fn tools() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({
             "name": "hindsight_create_bank",
             "description": "Create or update an isolated memory bank with a mission and CARA disposition.",
@@ -486,7 +517,35 @@ fn tools() -> Vec<Value> {
                 "required": ["name"]
             }
         }),
-    ]
+    ];
+    for tool in &mut tools {
+        let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+        tool["annotations"] = annotations_for(name);
+    }
+    tools
+}
+
+fn annotations_for(name: &str) -> Value {
+    let (read_only, destructive, idempotent) = match name {
+        "hindsight_list_banks"
+        | "hindsight_recall"
+        | "hindsight_reflect"
+        | "hindsight_stats"
+        | "hindsight_entities"
+        | "hindsight_graph"
+        | "hindsight_list_mental_models"
+        | "hindsight_get_mental_model" => (true, false, true),
+        "hindsight_delete_mental_model" => (false, true, true),
+        "hindsight_create_bank" | "hindsight_retain" => (false, false, true),
+        _ => (false, false, false),
+    };
+    json!({
+        "title": name,
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": false,
+    })
 }
 
 fn bank_arg(args: &Value, default_bank: &str) -> String {
@@ -615,6 +674,40 @@ mod tests {
         let out = handle_line(&engine, &recall.to_string()).unwrap();
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["result"]["isError"], false);
+    }
+
+    #[test]
+    fn unknown_method_returns_method_not_found() {
+        let engine = HindsightEngine::open_in_memory().unwrap();
+        let req = json!({"jsonrpc": "2.0", "id": 7, "method": "does/not/exist"});
+        let out = handle_line(&engine, &req.to_string()).unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn tools_list_advertises_read_only_annotations() {
+        let engine = HindsightEngine::open_in_memory().unwrap();
+        let list = dispatch(&engine, "tools/list", &Value::Null).unwrap();
+        let recall = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "hindsight_recall")
+            .unwrap();
+        assert_eq!(recall["annotations"]["readOnlyHint"], true);
+    }
+
+    #[test]
+    fn initialize_negotiates_a_supported_protocol_version() {
+        let engine = HindsightEngine::open_in_memory().unwrap();
+        let init = dispatch(
+            &engine,
+            "initialize",
+            &json!({"protocolVersion": "2025-06-18"}),
+        )
+        .unwrap();
+        assert_eq!(init["protocolVersion"], "2025-06-18");
     }
 
     #[test]

@@ -146,9 +146,17 @@ selection uses `HINDSIGHT_*` environment variables only; a generic
 
 ## Known limitations
 
-- No authentication on the REST or MCP servers; bind them to localhost unless
-  you add a trusted proxy.
+- The REST server is unauthenticated on loopback unless `HINDSIGHT_HTTP_TOKEN`
+  is set. On a non-loopback bind without a configured token it generates and
+  prints a per-run bearer token. Put a trusted proxy/TLS terminator in front of
+  any public deployment. MCP is stdio-only and trusts the launching client;
+  there is no MCP authentication.
 - No background worker: consolidation is explicit, on-write, or polled.
 - Offline retrieval is heuristic by design; synonym-heavy queries benefit from
   an OpenAI-compatible embedding backend.
+- FTS5 BM25 IDF is shared across all banks in one index; per-bank FTS isolation
+  is future work. Retrieval uses BM25 rank, not its raw cross-bank magnitude.
+- Temporal day boundaries use UTC; there is no per-bank/CLI timezone yet.
+- REST serializes engine access through one mutex, so a slow provider call
+  blocks other REST requests.
 - Single-process, single-writer SQLite; not a multi-tenant service.

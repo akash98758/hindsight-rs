@@ -365,6 +365,9 @@ impl SqliteStore {
         if !self.conn.is_autocommit() {
             let _ = self.conn.execute_batch("ROLLBACK");
         }
+        // Vectors loaded during an uncommitted transaction no longer match the
+        // database after rollback.
+        self.vector_cache.borrow_mut().clear();
     }
 
     // -------------------------------------------------------------------------
@@ -378,6 +381,11 @@ impl SqliteStore {
         mission: Option<&str>,
         disposition: Disposition,
     ) -> Result<MemoryBank> {
+        if id.trim().is_empty() {
+            return Err(HindsightError::InvalidInput(
+                "bank id must not be empty".into(),
+            ));
+        }
         let now = Utc::now();
         let display_name = name.unwrap_or(id);
         let mission_str = mission.unwrap_or("");
@@ -753,12 +761,12 @@ impl SqliteStore {
         }
     }
 
-    pub fn link_memory_entity(&self, memory_id: &str, entity_id: &str) -> Result<()> {
-        self.conn.execute(
+    pub fn link_memory_entity(&self, memory_id: &str, entity_id: &str) -> Result<bool> {
+        let inserted = self.conn.execute(
             "INSERT OR IGNORE INTO memory_entities (memory_id, entity_id) VALUES (?1, ?2)",
             params![memory_id, entity_id],
         )?;
-        Ok(())
+        Ok(inserted > 0)
     }
 
     /// Records or strengthens an entity edge. Each distinct
@@ -816,6 +824,7 @@ impl SqliteStore {
         bank_id: &str,
         name: &str,
         entity_type: &str,
+        summary: Option<&str>,
         mention_count: u64,
     ) -> Result<Entity> {
         let canon = canonicalize(name);
@@ -823,9 +832,10 @@ impl SqliteStore {
         let new_id = Uuid::new_v4().to_string();
         self.conn.execute(
             r#"
-            INSERT INTO entities (id, bank_id, name, canonical_name, entity_type, mention_count, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+            INSERT INTO entities (id, bank_id, name, canonical_name, entity_type, summary, mention_count, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
             ON CONFLICT(bank_id, canonical_name) DO UPDATE SET
+                summary = COALESCE(excluded.summary, summary),
                 mention_count = MAX(mention_count, excluded.mention_count),
                 updated_at = excluded.updated_at
             "#,
@@ -835,6 +845,7 @@ impl SqliteStore {
                 name,
                 canon,
                 entity_type,
+                summary,
                 mention_count.min(i64::MAX as u64) as i64,
                 now
             ],
@@ -938,17 +949,26 @@ impl SqliteStore {
     /// Ids and text of every memory in a bank (or all banks when `bank_id` is `None`),
     /// for re-embedding.
     pub fn list_memory_contents(&self, bank_id: Option<&str>) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(if bank_id.is_some() {
-            "SELECT id, content FROM memories WHERE bank_id = ?1 ORDER BY created_at, id"
-        } else {
-            "SELECT id, content FROM memories ORDER BY bank_id, created_at, id"
-        })?;
-        let rows = stmt.query_map(params![bank_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        if let Some(bank_id) = bank_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, content FROM memories WHERE bank_id = ?1 ORDER BY created_at, id",
+            )?;
+            let rows = stmt.query_map(params![bank_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, content FROM memories ORDER BY bank_id, created_at, id")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
     }
@@ -989,14 +1009,16 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Refines an existing consolidated observation in place: unions evidence ids and
-    /// source quotes, raises confidence, and refreshes the proof count instead of
-    /// inserting a duplicate observation.
+    /// Refines an existing consolidated observation in place: updates its text
+    /// when supplied, unions evidence ids and source quotes, blends confidence,
+    /// and refreshes the proof count instead of inserting a duplicate observation.
     pub fn refine_observation(
         &self,
         id: &str,
+        new_content: Option<&str>,
         add_evidence: &[String],
         add_quotes: &[String],
+        add_tags: &[String],
         new_confidence: f32,
     ) -> Result<()> {
         let mem = self.get_memory(id)?;
@@ -1004,6 +1026,13 @@ impl SqliteStore {
         for e in add_evidence {
             if !evidence.contains(e) {
                 evidence.push(e.clone());
+            }
+        }
+
+        let mut tags = mem.tags.clone();
+        for tag in add_tags {
+            if !tags.contains(tag) {
+                tags.push(tag.clone());
             }
         }
 
@@ -1028,16 +1057,23 @@ impl SqliteStore {
             serde_json::json!(Utc::now().to_rfc3339()),
         );
 
-        let confidence = mem.confidence.max(new_confidence).min(0.99);
+        // New evidence can lower as well as raise confidence; blend rather than
+        // ratcheting the old value upward forever.
+        let confidence = ((mem.confidence + new_confidence) / 2.0).clamp(0.0, 0.99);
         self.conn.execute(
-            "UPDATE memories SET evidence_ids_json = ?1, metadata_json = ?2, confidence = ?3 WHERE id = ?4",
+            "UPDATE memories SET content = COALESCE(?1, content), evidence_ids_json = ?2, tags_json = ?3, metadata_json = ?4, confidence = ?5 WHERE id = ?6",
             params![
+                new_content,
                 serde_json::to_string(&evidence)?,
+                serde_json::to_string(&tags)?,
                 serde_json::to_string(&metadata)?,
                 confidence,
                 id,
             ],
         )?;
+        if new_content.is_some() {
+            self.vector_cache.borrow_mut().remove(mem.bank_id.as_str());
+        }
         Ok(())
     }
 
@@ -1417,6 +1453,20 @@ impl SqliteStore {
         } else {
             format!("AND m.kind IN ({})", kind_placeholders.join(", "))
         };
+        let tag_base = bind.len();
+        let mut tag_placeholders = Vec::new();
+        for (i, tag) in tags.iter().enumerate() {
+            tag_placeholders.push(format!("?{}", tag_base + i + 1));
+            bind.push(Box::new(tag.clone()));
+        }
+        let tag_clause = if tag_placeholders.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "AND EXISTS (SELECT 1 FROM json_each(m.tags_json) jt WHERE jt.value IN ({}))",
+                tag_placeholders.join(", ")
+            )
+        };
         let limit_idx = bind.len() + 1;
         bind.push(Box::new((limit * 3) as i64));
 
@@ -1425,7 +1475,7 @@ impl SqliteStore {
             SELECT m.id, m.kind, m.tags_json, -bm25(memories_fts) AS score
             FROM memories_fts
             JOIN memories m ON m.rowid = memories_fts.rowid
-            WHERE m.bank_id = ?1 AND memories_fts MATCH ?2 {kind_clause}
+            WHERE m.bank_id = ?1 AND memories_fts MATCH ?2 {kind_clause} {tag_clause}
             ORDER BY score DESC
             LIMIT ?{limit_idx}
             "#
@@ -1682,31 +1732,57 @@ impl SqliteStore {
              FROM memories WHERE bank_id = ?1",
         );
         let mut bind: Vec<Box<dyn ToSql>> = vec![Box::new(bank_id.to_string())];
+        if !kinds.is_empty() {
+            let base = bind.len();
+            let placeholders = (0..kinds.len())
+                .map(|i| format!("?{}", base + i + 1))
+                .collect::<Vec<_>>();
+            for kind in kinds {
+                bind.push(Box::new(kind.as_str().to_string()));
+            }
+            sql.push_str(&format!(" AND kind IN ({})", placeholders.join(", ")));
+        }
+        if !tags.is_empty() {
+            let base = bind.len();
+            let placeholders = (0..tags.len())
+                .map(|i| format!("?{}", base + i + 1))
+                .collect::<Vec<_>>();
+            for tag in tags {
+                bind.push(Box::new(tag.clone()));
+            }
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM json_each(tags_json) jt WHERE jt.value IN ({}))",
+                placeholders.join(", ")
+            ));
+        }
         if let Some(w) = window {
-            let lo = w
-                .start
-                .unwrap_or(anchor)
-                .checked_sub_signed(chrono::Duration::days(DECAY_REACH_DAYS))
-                .unwrap_or(anchor)
-                .to_rfc3339();
-            let hi = w
-                .end
-                .unwrap_or(anchor)
-                .checked_add_signed(chrono::Duration::days(DECAY_REACH_DAYS))
-                .unwrap_or(anchor)
-                .to_rfc3339();
-            sql.push_str(
-                " AND effective_at >= ?2
-                  AND COALESCE(occurred_start, occurred_end, mentioned_at) <= ?3",
-            );
-            bind.push(Box::new(lo));
-            bind.push(Box::new(hi));
+            if let Some(start) = w.start {
+                let lo = start
+                    .checked_sub_signed(chrono::Duration::days(DECAY_REACH_DAYS))
+                    .unwrap_or(start)
+                    .to_rfc3339();
+                let idx = bind.len() + 1;
+                sql.push_str(&format!(" AND effective_at >= ?{idx}"));
+                bind.push(Box::new(lo));
+            }
+            if let Some(end) = w.end {
+                let hi = end
+                    .checked_add_signed(chrono::Duration::days(DECAY_REACH_DAYS))
+                    .unwrap_or(end)
+                    .to_rfc3339();
+                let idx = bind.len() + 1;
+                sql.push_str(&format!(
+                    " AND COALESCE(occurred_start, occurred_end, mentioned_at) <= ?{idx}"
+                ));
+                bind.push(Box::new(hi));
+            }
         } else {
             let earliest = anchor
                 .checked_sub_signed(chrono::Duration::days(RECENCY_REACH_DAYS))
                 .unwrap_or(anchor)
                 .to_rfc3339();
-            sql.push_str(" AND effective_at >= ?2");
+            let idx = bind.len() + 1;
+            sql.push_str(&format!(" AND effective_at >= ?{idx}"));
             bind.push(Box::new(earliest));
         }
         bind.push(Box::new((limit * 3) as i64));
@@ -1752,6 +1828,11 @@ impl SqliteStore {
     // -------------------------------------------------------------------------
 
     pub fn upsert_mental_model(&self, model: &MentalModel) -> Result<MentalModel> {
+        if model.name.trim().is_empty() {
+            return Err(HindsightError::InvalidInput(
+                "mental model name must not be empty".into(),
+            ));
+        }
         let tags_json = serde_json::to_string(&model.tags)?;
         self.conn.execute(
             r#"

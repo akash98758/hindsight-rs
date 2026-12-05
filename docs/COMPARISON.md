@@ -52,7 +52,7 @@ A side-by-side comparison of [Vectorize Hindsight](https://github.com/vectorize-
 | REST API / HTTP server | yes | yes (embedded `serve`, core routes) |
 | MCP server | yes | yes (embedded `mcp`, stdio JSON-RPC) |
 | SDKs (Python / Node / Go / REST) | yes | no (CLI + Rust lib + REST/MCP) |
-| Control-plane UI / multi-tenant / auth | yes | no |
+| Control-plane UI / multi-tenant / auth | yes | no UI or multi-tenant isolation; optional REST bearer token |
 | Docker / Helm / managed cloud | yes | no |
 | Published benchmarks (LongMemEval) | yes | no |
 
@@ -134,7 +134,7 @@ Reasonable next steps for hindsight-rs, in rough order of impact:
 
 1. Optional local embedding backend (e.g. ONNX/fastembed) for real semantic vectors offline.
 2. A real background worker/daemon (file-watch or on-write debounce) instead of polling.
-3. Auth and multi-tenant controls for `serve` / `mcp` deployments.
+3. OAuth/OIDC, MCP authentication, and multi-tenant controls for `serve` deployments.
 4. Retrieval benchmarks on a public dataset to make quality claims measurable.
 5. Optional Postgres backend behind the same store trait.
 
@@ -144,7 +144,6 @@ hindsight-rs v0.2.0 is validated by:
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace --locked` (8 unit + 5 integration tests)
-- End-to-end smoke tests of the REST socket server and the MCP stdio server
+- `cargo test --workspace --locked` (22 unit + 5 integration + 10 regression tests)
 - CI on Linux, macOS, and Windows
-- Tagged releases producing signed-checksum archives for 5 targets
+- Tagged releases producing SHA-256 checksum archives for 5 targets (checksums are not cryptographically signed)

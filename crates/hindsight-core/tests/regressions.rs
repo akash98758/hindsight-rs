@@ -25,6 +25,18 @@ fn retain_dedupes_identical_content_within_a_bank() {
 }
 
 #[test]
+fn reindex_reembeds_all_memories_in_a_bank() {
+    let e = engine();
+    e.retain("b", RetainItem::new("PostgreSQL uses MVCC."))
+        .unwrap();
+    e.retain("b", RetainItem::new("Redis stores cache entries."))
+        .unwrap();
+
+    let updated = e.reindex(Some("b"), 1).unwrap();
+    assert_eq!(updated, 2);
+}
+
+#[test]
 fn re_retaining_a_document_replaces_its_prior_facts() {
     let e = engine();
 

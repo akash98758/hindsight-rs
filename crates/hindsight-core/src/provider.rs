@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -10,6 +11,39 @@ use crate::temporal::extract_temporal_window;
 use crate::types::{
     MemoryBank, MemoryKind, MemoryUnit, MentalModel, MentalModelKind, ScoredMemory,
 };
+
+const LLM_TIMEOUT: Duration = Duration::from_secs(60);
+const LLM_RETRIES: usize = 2;
+
+fn post_json(url: &str, api_key: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+    for attempt in 0..=LLM_RETRIES {
+        let response = ureq::post(url)
+            .timeout(LLM_TIMEOUT)
+            .set("Authorization", &format!("Bearer {api_key}"))
+            .set("Content-Type", "application/json")
+            .send_json(body.clone());
+        match response {
+            Ok(response) => {
+                return response
+                    .into_json()
+                    .map_err(|e| HindsightError::Provider(format!("invalid provider JSON: {e}")));
+            }
+            Err(ureq::Error::Status(status, _))
+                if (status == 429 || status >= 500) && attempt < LLM_RETRIES =>
+            {
+                std::thread::sleep(Duration::from_millis(250 * (1 << attempt)));
+            }
+            Err(err) => {
+                return Err(HindsightError::Provider(format!(
+                    "provider request failed: {err}"
+                )));
+            }
+        }
+    }
+    Err(HindsightError::Provider(
+        "provider request failed after retries".into(),
+    ))
+}
 
 /// Embedding model abstraction for semantic vector retrieval.
 pub trait Embedder: Send + Sync {
@@ -135,15 +169,8 @@ impl Embedder for OpenAiEmbedder {
             "input": texts,
         });
 
-        let resp = ureq::post(&url)
-            .set("Authorization", &format!("Bearer {}", self.api_key))
-            .set("Content-Type", "application/json")
-            .send_json(body)
+        let parsed = post_json(&url, &self.api_key, &body)
             .map_err(|e| HindsightError::Provider(format!("embedding request failed: {e}")))?;
-
-        let parsed: serde_json::Value = resp
-            .into_json()
-            .map_err(|e| HindsightError::Provider(format!("invalid embedding JSON: {e}")))?;
 
         let data = parsed["data"].as_array().ok_or_else(|| {
             HindsightError::Provider("missing 'data' in embedding response".into())
@@ -230,6 +257,19 @@ pub trait LlmProvider: Send + Sync {
         mental_models: &[MentalModel],
         memories: &[ScoredMemory],
     ) -> Result<String>;
+
+    /// Context-aware reflection. The default implementation preserves the
+    /// pre-existing behavior for third-party providers.
+    fn reflect_with_context(
+        &self,
+        bank: &MemoryBank,
+        query: &str,
+        _context: Option<&str>,
+        mental_models: &[MentalModel],
+        memories: &[ScoredMemory],
+    ) -> Result<String> {
+        self.reflect(bank, query, mental_models, memories)
+    }
 }
 
 /// Fast, offline deterministic extraction, consolidation, and CARA-aware reflection.
@@ -527,6 +567,21 @@ impl LlmProvider for HeuristicLlm {
 
         Ok(sections.join("\n\n"))
     }
+
+    fn reflect_with_context(
+        &self,
+        bank: &MemoryBank,
+        query: &str,
+        context: Option<&str>,
+        mental_models: &[MentalModel],
+        memories: &[ScoredMemory],
+    ) -> Result<String> {
+        let answer = self.reflect(bank, query, mental_models, memories)?;
+        Ok(match context.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(context) => format!("Context: {context}\n\n{answer}"),
+            None => answer,
+        })
+    }
 }
 
 /// OpenAI-compatible chat completions backend for LLM-powered `retain`, `consolidate`, and `reflect`.
@@ -554,7 +609,6 @@ impl OpenAiLlm {
         let url = format!("{}/chat/completions", self.base_url);
         let mut body = serde_json::json!({
             "model": self.model,
-            "temperature": 0.1,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user}
@@ -564,15 +618,8 @@ impl OpenAiLlm {
             body["response_format"] = serde_json::json!({"type": "json_object"});
         }
 
-        let resp = ureq::post(&url)
-            .set("Authorization", &format!("Bearer {}", self.api_key))
-            .set("Content-Type", "application/json")
-            .send_json(body)
+        let parsed = post_json(&url, &self.api_key, &body)
             .map_err(|e| HindsightError::Provider(format!("chat request failed: {e}")))?;
-
-        let parsed: serde_json::Value = resp
-            .into_json()
-            .map_err(|e| HindsightError::Provider(format!("invalid chat JSON: {e}")))?;
 
         parsed["choices"][0]["message"]["content"]
             .as_str()
@@ -581,6 +628,94 @@ impl OpenAiLlm {
                 HindsightError::Provider("missing message content in LLM response".into())
             })
     }
+}
+
+#[derive(Deserialize)]
+struct LlmFactsPayload {
+    facts: Vec<LlmFactItem>,
+}
+
+#[derive(Deserialize)]
+struct LlmFactItem {
+    content: String,
+    kind: String,
+    confidence: Option<f32>,
+    entities: Option<Vec<ExtractedEntity>>,
+    links: Option<Vec<ExtractedLinkSpec>>,
+    #[serde(default)]
+    occurred_start: Option<String>,
+    #[serde(default)]
+    occurred_end: Option<String>,
+}
+
+fn parse_rfc3339(value: Option<&str>) -> Option<DateTime<Utc>> {
+    value.and_then(|value| {
+        DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    })
+}
+
+fn split_content_chunks(content: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(512);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for word in content.split_whitespace() {
+        if !current.is_empty() && current.chars().count() + word.chars().count() + 1 > max_chars {
+            chunks.push(current.trim().to_string());
+            current.clear();
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.trim().is_empty() {
+        chunks.push(current.trim().to_string());
+    }
+    chunks
+}
+
+fn extract_facts_once(
+    llm: &OpenAiLlm,
+    content: &str,
+    context: Option<&str>,
+    mission: Option<&str>,
+    anchor: DateTime<Utc>,
+    kind_override: Option<MemoryKind>,
+) -> Result<Vec<ExtractedFact>> {
+    let system = "You are Hindsight's memory extraction engine. Decompose the input into atomic, self-contained facts. Classify each fact as 'world' (objective fact) or 'experience' (first-person event/action/preference). Extract named entities and links. Resolve relative dates against the anchor and return them as RFC3339 when possible. Return JSON: {\"facts\": [{\"content\": str, \"kind\": \"world\"|\"experience\", \"confidence\": 0.9, \"occurred_start\": \"RFC3339|null\", \"occurred_end\": \"RFC3339|null\", \"entities\": [{\"name\": str, \"entity_type\": str}], \"links\": [{\"source\": str, \"target\": str, \"relation\": str}]}]}.";
+    let user = format!(
+        "Anchor UTC: {}\nBank mission: {}\nContext: {}\nInput:\n{}",
+        anchor.to_rfc3339(),
+        mission.unwrap_or("general memory"),
+        context.unwrap_or("none"),
+        content
+    );
+
+    let raw = llm.chat(system, &user, true)?;
+    let parsed: LlmFactsPayload = serde_json::from_str(&raw).map_err(|e| {
+        HindsightError::Provider(format!("failed to parse extracted facts JSON: {e}"))
+    })?;
+
+    let mut out = Vec::with_capacity(parsed.facts.len());
+    for item in parsed.facts {
+        let kind = kind_override
+            .unwrap_or_else(|| item.kind.parse::<MemoryKind>().unwrap_or(MemoryKind::World));
+        let window = extract_temporal_window(&item.content, anchor);
+        out.push(ExtractedFact {
+            content: item.content,
+            kind,
+            occurred_start: parse_rfc3339(item.occurred_start.as_deref())
+                .or_else(|| window.as_ref().and_then(|w| w.start)),
+            occurred_end: parse_rfc3339(item.occurred_end.as_deref())
+                .or_else(|| window.as_ref().and_then(|w| w.end)),
+            confidence: item.confidence.unwrap_or(0.9).clamp(0.0, 1.0),
+            entities: item.entities.unwrap_or_default(),
+            links: item.links.unwrap_or_default(),
+        });
+    }
+    Ok(out)
 }
 
 impl LlmProvider for OpenAiLlm {
@@ -596,47 +731,21 @@ impl LlmProvider for OpenAiLlm {
         anchor: DateTime<Utc>,
         kind_override: Option<MemoryKind>,
     ) -> Result<Vec<ExtractedFact>> {
-        #[derive(Deserialize)]
-        struct LlmFactsPayload {
-            facts: Vec<LlmFactItem>,
-        }
-        #[derive(Deserialize)]
-        struct LlmFactItem {
-            content: String,
-            kind: String,
-            confidence: Option<f32>,
-            entities: Option<Vec<ExtractedEntity>>,
-            links: Option<Vec<ExtractedLinkSpec>>,
+        const MAX_EXTRACT_CHARS: usize = 12_000;
+
+        let chunks = split_content_chunks(content, MAX_EXTRACT_CHARS);
+        if chunks.is_empty() {
+            return Ok(Vec::new());
         }
 
-        let system = "You are Hindsight's memory extraction engine. Decompose the input into atomic, self-contained facts. Classify each fact as 'world' (objective fact) or 'experience' (first-person event/action/preference). Extract named entities and links. Return JSON: {\"facts\": [{\"content\": str, \"kind\": \"world\"|\"experience\", \"confidence\": 0.9, \"entities\": [{\"name\": str, \"entity_type\": str}], \"links\": [{\"source\": str, \"target\": str, \"relation\": str}]}]}.";
-        let user = format!(
-            "Anchor UTC: {}\nBank mission: {}\nContext: {}\nInput:\n{}",
-            anchor.to_rfc3339(),
-            mission.unwrap_or("general memory"),
-            context.unwrap_or("none"),
-            content
-        );
-
-        let raw = self.chat(system, &user, true)?;
-        let parsed: LlmFactsPayload = serde_json::from_str(&raw).map_err(|e| {
-            HindsightError::Provider(format!("failed to parse extracted facts JSON: {e}"))
-        })?;
-
-        let mut out = Vec::with_capacity(parsed.facts.len());
-        for item in parsed.facts {
-            let kind = kind_override
-                .unwrap_or_else(|| item.kind.parse::<MemoryKind>().unwrap_or(MemoryKind::World));
-            let window = extract_temporal_window(&item.content, anchor);
-            out.push(ExtractedFact {
-                content: item.content,
-                kind,
-                occurred_start: window.as_ref().and_then(|w| w.start),
-                occurred_end: window.as_ref().and_then(|w| w.end),
-                confidence: item.confidence.unwrap_or(0.9).clamp(0.0, 1.0),
-                entities: item.entities.unwrap_or_default(),
-                links: item.links.unwrap_or_default(),
-            });
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for chunk in chunks {
+            for fact in extract_facts_once(self, &chunk, context, mission, anchor, kind_override)? {
+                if seen.insert(fact.content.clone()) {
+                    out.push(fact);
+                }
+            }
         }
         Ok(out)
     }
@@ -655,7 +764,7 @@ impl LlmProvider for OpenAiLlm {
             observations: Vec<ConsolidatedObservation>,
         }
 
-        let system = "You are Hindsight's memory consolidation engine. Synthesize related raw world facts and experiences into concise, evidence-backed observations. Return JSON: {\"observations\": [{\"content\": str, \"confidence\": 0.85, \"evidence_ids\": [str], \"entities\": [{\"name\": str, \"entity_type\": str}]}]}.";
+        let system = "You are Hindsight's memory consolidation engine. Synthesize related raw world facts and experiences into concise, evidence-backed observations. Every evidence id MUST be copied exactly from the supplied facts; never invent ids. Include short verbatim evidence_quotes when possible. Return JSON: {\"observations\": [{\"content\": str, \"confidence\": 0.85, \"evidence_ids\": [str], \"topic\": str, \"evidence_quotes\": [str], \"entities\": [{\"name\": str, \"entity_type\": str}]}]}.";
         let facts_json = serde_json::to_string(
             &facts
                 .iter()
@@ -665,7 +774,13 @@ impl LlmProvider for OpenAiLlm {
         let obs_json = serde_json::to_string(
             &existing_observations
                 .iter()
-                .map(|o| serde_json::json!({"id": o.id, "content": o.content}))
+                .map(|o| {
+                    serde_json::json!({
+                        "id": o.id,
+                        "content": o.content,
+                        "topic": o.metadata.get("topic"),
+                    })
+                })
                 .collect::<Vec<_>>(),
         )?;
         let user = format!(
@@ -684,6 +799,17 @@ impl LlmProvider for OpenAiLlm {
         &self,
         bank: &MemoryBank,
         query: &str,
+        mental_models: &[MentalModel],
+        memories: &[ScoredMemory],
+    ) -> Result<String> {
+        self.reflect_with_context(bank, query, None, mental_models, memories)
+    }
+
+    fn reflect_with_context(
+        &self,
+        bank: &MemoryBank,
+        query: &str,
+        context: Option<&str>,
         mental_models: &[MentalModel],
         memories: &[ScoredMemory],
     ) -> Result<String> {
@@ -722,8 +848,9 @@ impl LlmProvider for OpenAiLlm {
             .collect();
 
         let user = format!(
-            "Query: {}\n\nMental Models:\n{}\n\nRetrieved Memories:\n{}",
+            "Query: {}\nContext: {}\n\nMental Models:\n{}\n\nRetrieved Memories:\n{}",
             query,
+            context.unwrap_or("none"),
             if mm_text.is_empty() {
                 "None".into()
             } else {
@@ -851,7 +978,7 @@ fn infer_entity_links(text: &str, entities: &[ExtractedEntity]) -> Vec<Extracted
         ("related to", "related_to"),
     ]
     .iter()
-    .find(|(kw, _)| lower.contains(kw))
+    .find(|(kw, _)| contains_keyword(&lower, kw))
     .map(|(_, rel)| *rel)
     .unwrap_or("co_occurs_with");
 
@@ -865,6 +992,14 @@ fn infer_entity_links(text: &str, entities: &[ExtractedEntity]) -> Vec<Extracted
         });
     }
     links
+}
+
+fn contains_keyword(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(index, _)| {
+        let before = haystack[..index].chars().next_back();
+        let after = haystack[index + needle.len()..].chars().next();
+        before.is_none_or(|c| !c.is_alphanumeric()) && after.is_none_or(|c| !c.is_alphanumeric())
+    })
 }
 
 fn classify_memory_kind(text: &str, context: Option<&str>) -> MemoryKind {
@@ -1020,6 +1155,7 @@ fn is_sentence_starter_stopword(w: &str) -> bool {
             | "also"
             | "note"
             | "we"
+            | "our"
             | "i"
             | "it"
             | "they"
@@ -1031,6 +1167,11 @@ fn is_sentence_starter_stopword(w: &str) -> bool {
             | "today"
             | "yesterday"
             | "last"
+            | "dr"
+            | "mr"
+            | "mrs"
+            | "ms"
+            | "prof"
     )
 }
 
@@ -1092,6 +1233,41 @@ mod tests {
         let sim_related = cosine_similarity(&vecs[0], &vecs[1]);
         let sim_unrelated = cosine_similarity(&vecs[0], &vecs[2]);
         assert!(sim_related > sim_unrelated + 0.25);
+    }
+
+    #[test]
+    fn long_content_is_chunked_without_losing_words() {
+        let text = std::iter::repeat_n("alpha", 5000)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chunks = split_content_chunks(&text, 1000);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 1000));
+        let words: usize = chunks
+            .iter()
+            .map(|chunk| chunk.split_whitespace().count())
+            .sum();
+        assert_eq!(words, 5000);
+    }
+
+    #[test]
+    fn entity_extraction_skips_common_titles_and_possessives() {
+        let entities = extract_entities_from_text("Our team met Dr. Smith.");
+        assert!(!entities.iter().any(|e| e.name.eq_ignore_ascii_case("our")));
+        assert!(!entities.iter().any(|e| e.name.eq_ignore_ascii_case("dr")));
+        assert!(entities.iter().any(|e| e.name == "Smith"));
+    }
+
+    #[test]
+    fn relation_keywords_require_word_boundaries() {
+        assert!(!contains_keyword("authentication service", "then"));
+        assert!(contains_keyword("we deployed then restarted", "then"));
+    }
+
+    #[test]
+    fn rfc3339_parsing_rejects_non_dates() {
+        assert!(parse_rfc3339(Some("2025-01-02T03:04:05Z")).is_some());
+        assert!(parse_rfc3339(Some("yesterday")).is_none());
     }
 
     #[test]

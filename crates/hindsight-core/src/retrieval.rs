@@ -113,6 +113,32 @@ pub fn execute_tempr_recall(
         scores_by_id.retain(|_, s| s.semantic > 0.0 || s.bm25 > 0.0 || s.graph > 0.0);
     }
 
+    // Apply hard time bounds before normalizing RRF, otherwise out-of-window
+    // memories can set max_rrf and distort every surviving score.
+    if req.after.is_some() || req.before.is_some() {
+        scores_by_id.retain(|id, _| {
+            let Ok(mem) = store.get_memory(id) else {
+                return false;
+            };
+            if let Some(after) = req.after {
+                let t = mem
+                    .occurred_end
+                    .or(mem.occurred_start)
+                    .unwrap_or(mem.mentioned_at);
+                if t < after {
+                    return false;
+                }
+            }
+            if let Some(before) = req.before {
+                let t = mem.occurred_start.unwrap_or(mem.mentioned_at);
+                if t > before {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
     let max_rrf = scores_by_id
         .values()
         .map(|s| s.rrf)
@@ -351,4 +377,45 @@ fn is_common_word(w: &str) -> bool {
             | "not"
             | "no"
     )
+}
+
+#[cfg(test)]
+mod temporal_window_tests {
+    use super::*;
+    use chrono::{Datelike, TimeZone, Utc};
+
+    #[test]
+    fn test_merge_temporal_windows() {
+        let anchor = Utc.with_ymd_and_hms(2026, 4, 15, 12, 0, 0).unwrap();
+        let nl_window = extract_temporal_window("this month", anchor);
+
+        // Test that explicit params override NL window
+        let explicit_after = Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
+        let merged = merge_temporal_windows(Some(explicit_after), None, nl_window.as_ref());
+
+        assert_eq!(merged.unwrap().start, Some(explicit_after));
+
+        // Test combining explicit and NL
+        let nl_window2 = extract_temporal_window("March 2026", anchor);
+        let explicit_before = Utc.with_ymd_and_hms(2026, 3, 15, 0, 0, 0).unwrap();
+        let merged2 =
+            merge_temporal_windows(None, Some(explicit_before), nl_window2.as_ref()).unwrap();
+
+        assert_eq!(merged2.start.unwrap().day(), 1); // From NL
+        assert_eq!(merged2.end, Some(explicit_before)); // From explicit
+
+        // Test no explicit params, just NL
+        let merged3 = merge_temporal_windows(None, None, nl_window.as_ref());
+        assert!(merged3.is_some());
+
+        // Test no NL, just explicit
+        let merged4 = merge_temporal_windows(
+            Some(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()),
+            Some(Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap()),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(merged4.matched_phrase, None);
+    }
 }

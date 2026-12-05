@@ -135,6 +135,7 @@ hindsight-rs -b eng mcp
 | `recall` | TEMPR retrieval with optional `--explain` per-arm scores |
 | `reflect` | Disposition-aware answer with citations |
 | `consolidate` | Turn raw facts into observations (`--watch` to poll) |
+| `reindex` | Re-embed a bank with the configured embedder |
 | `model create \| list \| show \| refresh \| delete` | Standing mental models |
 | `entities` | List discovered entities |
 | `graph` | Inspect the entity graph |
@@ -164,7 +165,7 @@ The four ranked lists are fused with **Reciprocal Rank Fusion** (`k = 60`), rera
   - **Consolidation**: groups related facts, tracks `proof_count` and evidence quotes, and refines observations instead of duplicating them.
   - **Providers**: offline `LocalHashEmbedder` + `HeuristicLlm`, or any OpenAI-compatible API.
   - **Embedded interfaces**: `http` (REST) and `mcp` (stdio JSON-RPC) modules, so no separate server is required.
-- **`crates/hindsight-cli`** — the `hindsight-rs` binary (`bank`, `retain`, `recall`, `reflect`, `consolidate`, `model`, `entities`, `graph`, `stats`, `export`, `import`, `serve`, `mcp`).
+- **`crates/hindsight-cli`** — the `hindsight-rs` binary (`bank`, `retain`, `recall`, `reflect`, `consolidate`, `reindex`, `model`, `entities`, `graph`, `stats`, `export`, `import`, `serve`, `mcp`).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data model, write path, retrieval pipeline, and performance design.
 
@@ -188,9 +189,10 @@ hindsight-rs -b eng serve --host 127.0.0.1 --port 8080
 | POST | `/banks/{bank}/recall` | TEMPR recall (`query`, `budget`, `max_tokens`, `kinds`, `tags`, `after`, `before`) |
 | POST | `/banks/{bank}/reflect` | reflect with citations |
 | POST | `/banks/{bank}/consolidate` | consolidate facts into observations |
+| POST | `/banks/{bank}/reindex` | re-embed all memories with the active embedder |
 | GET | `/banks/{bank}/stats` | counts |
 | GET | `/banks/{bank}/entities` | entities (`limit`) |
-| GET | `/banks/{bank}/graph` | entity graph (`entity`, `depth`) |
+| GET | `/banks/{bank}/graph/{entity}` | entity graph (`depth`) |
 | GET | `/banks/{bank}/models` | list mental models |
 | POST | `/banks/{bank}/models` | create mental model (`name`, `query`, `kind`) |
 | GET | `/banks/{bank}/models/{name}` | get mental model |
@@ -198,6 +200,13 @@ hindsight-rs -b eng serve --host 127.0.0.1 --port 8080
 | DELETE | `/banks/{bank}/models/{name}` | delete mental model |
 | GET | `/banks/{bank}/export` | export bank as JSON |
 | POST | `/banks/import` | import an exported bank |
+
+The server binds to loopback by default. If you bind to a non-loopback host, set
+`HINDSIGHT_HTTP_TOKEN` and send `Authorization: Bearer <token>`; if it is unset,
+the server generates a per-run token and prints it at startup. `/health` stays
+public for liveness probes. CORS headers are disabled unless
+`HINDSIGHT_CORS_ORIGIN` names one exact origin. `HINDSIGHT_HTTP_MAX_CONNECTIONS`
+(default `64`) bounds concurrent connections.
 
 ```sh
 curl -s http://127.0.0.1:8080/banks/eng/retain \
@@ -255,8 +264,19 @@ export HINDSIGHT_API_KEY="sk-..."
 # export HINDSIGHT_BASE_URL="https://api.openai.com/v1"
 # export HINDSIGHT_LLM_MODEL="gpt-4o-mini"
 # export HINDSIGHT_EMBED_MODEL="text-embedding-3-small"
+# export HINDSIGHT_EMBED_DIM=1536
 
 hindsight-rs --provider openai -b eng reflect "Summarize recent database incidents"
+```
+
+A base URL with no key works for local OpenAI-compatible servers such as Ollama:
+
+```sh
+export HINDSIGHT_BASE_URL="http://localhost:11434/v1"
+export HINDSIGHT_LLM_MODEL="llama3.1"
+export HINDSIGHT_EMBED_MODEL="nomic-embed-text"
+export HINDSIGHT_EMBED_DIM=768
+hindsight-rs --provider openai -b eng recall "local models"
 ```
 
 Only `HINDSIGHT_*` variables are used for provider selection; a generic `OPENAI_API_KEY` is not picked up implicitly.
@@ -303,7 +323,7 @@ Yes. Prebuilt binaries cover Linux (x86_64, aarch64), macOS (x86_64, aarch64), a
 Observations are refined in place: related facts increase `proof_count` and update evidence instead of creating a new near-duplicate.
 
 **Is there a hosted or multi-tenant version?**
-No. This project is intentionally a single-process, local-first engine without auth or a control plane.
+No. This project is intentionally a single-process, local-first engine without a multi-user control plane. The REST server supports an optional bearer token (`HINDSIGHT_HTTP_TOKEN`) but has no tenant isolation beyond separate banks.
 
 **What is TEMPR?**
 A four-arm retrieval strategy: semantic, keyword (BM25), entity graph, and temporal, fused with Reciprocal Rank Fusion.
@@ -313,7 +333,7 @@ Yes. Use `hindsight-core` directly; the CLI, REST, and MCP servers are thin wrap
 
 ## Roadmap
 
-- Authentication for the REST and MCP servers
+- OAuth/OIDC and MCP authentication
 - Background consolidation worker
 - ONNX / local embedding models
 - Upstream-compatible HTTP API

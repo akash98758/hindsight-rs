@@ -175,10 +175,21 @@ pub fn extract_temporal_window(text: &str, anchor: DateTime<Utc>) -> Option<Temp
         });
     }
 
-    // 7. Standalone year ("in 2025")
+    // 7. Standalone year ("in 2025"), and "since 2024" as an open-ended
+    // window from the start of that year through the anchor.
     if let Some(cap) = STANDALONE_YEAR_RE.captures(&lower)
         && let Ok(y) = cap[1].parse::<i32>()
     {
+        if cap[0].trim_start().starts_with("since") {
+            let start = NaiveDate::from_ymd_opt(y, 1, 1)?
+                .and_hms_opt(0, 0, 0)?
+                .and_utc();
+            return Some(TemporalWindow {
+                start: Some(start),
+                end: Some(anchor),
+                matched_phrase: Some(cap[0].to_string()),
+            });
+        }
         return Some(year_window(y, cap[0].to_string()));
     }
 
@@ -330,6 +341,14 @@ mod tests {
     }
 
     #[test]
+    fn since_a_year_is_open_ended_through_the_anchor() {
+        let anchor = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+        let w = extract_temporal_window("active since 2024", anchor).unwrap();
+        assert_eq!(w.start.unwrap().date_naive().to_string(), "2024-01-01");
+        assert_eq!(w.end, Some(anchor));
+    }
+
+    #[test]
     fn cued_or_dated_months_still_parse() {
         let anchor = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
 
@@ -344,5 +363,122 @@ mod tests {
         // Explicit year without a cue still counts.
         let w3 = extract_temporal_window("our March 2026 roadmap", anchor).unwrap();
         assert_eq!(w3.start.unwrap().date_naive().to_string(), "2026-03-01");
+    }
+
+    #[test]
+    fn test_temporal_extraction_variations() {
+        let anchor = Utc.with_ymd_and_hms(2026, 4, 15, 12, 0, 0).unwrap();
+
+        // Test quarter extraction
+        let q1 = extract_temporal_window("What happened in Q1 2026?", anchor).unwrap();
+        assert_eq!(q1.start.unwrap().date_naive().to_string(), "2026-01-01");
+        assert_eq!(q1.end.unwrap().date_naive().to_string(), "2026-03-31");
+
+        // Test Q4 extraction
+        let q4 = extract_temporal_window("Incidents in Q4 2025", anchor).unwrap();
+        assert_eq!(q4.start.unwrap().date_naive().to_string(), "2025-10-01");
+        assert_eq!(q4.end.unwrap().date_naive().to_string(), "2025-12-31");
+
+        // Test relative time expressions ("2 weeks ago" -> target = 2026-04-01 +/- 3 days)
+        let w7 = extract_temporal_window("Bugs fixed 2 weeks ago", anchor).unwrap();
+        let expected_target = Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap();
+        let expected_start = expected_target - chrono::Duration::days(3);
+        let expected_end = expected_target + chrono::Duration::days(3);
+
+        assert_eq!(
+            w7.start.unwrap().date_naive().to_string(),
+            expected_start.date_naive().to_string()
+        );
+        assert_eq!(
+            w7.end.unwrap().date_naive().to_string(),
+            expected_end.date_naive().to_string()
+        );
+
+        // Test larger relative time expressions ("6 months ago" -> target = 2025-10-15 +/- 15 days)
+        let w180 = extract_temporal_window("Issues from 6 months ago", anchor).unwrap();
+        assert_eq!(w180.start.unwrap().date_naive().to_string(), "2025-09-30");
+        assert_eq!(w180.end.unwrap().date_naive().to_string(), "2025-10-30");
+
+        // Explicit future month+year parses, while unsupported "from now" returns None
+        assert!(extract_temporal_window("Plans for 3 months from now", anchor).is_none());
+        let w_future = extract_temporal_window("Plans for July 2026", anchor).unwrap();
+        assert_eq!(w_future.start.unwrap().year(), 2026);
+        assert_eq!(w_future.start.unwrap().month(), 7);
+    }
+
+    #[test]
+    fn test_temporal_edge_cases() {
+        let anchor = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+
+        // Test very large numbers that might cause overflow:
+        // must return None instead of panicking
+        assert!(extract_temporal_window("What happened 999999999999 days ago?", anchor).is_none());
+
+        // Test edge of year
+        let dec = extract_temporal_window("Deployments in December", anchor).unwrap();
+        assert_eq!(dec.start.unwrap().year(), 2025); // Previous year for anchor at Jan 1
+
+        // Test leap years
+        let anchor_leap = Utc.with_ymd_and_hms(2024, 3, 1, 0, 0, 0).unwrap();
+        let feb_leap =
+            extract_temporal_window("Production issues in February", anchor_leap).unwrap();
+
+        // February 2024 has 29 days
+        assert_eq!(feb_leap.end.unwrap().day(), 29);
+    }
+
+    #[test]
+    fn test_complex_overlap_scoring() {
+        let anchor = Utc.with_ymd_and_hms(2026, 4, 15, 12, 0, 0).unwrap();
+        let window = TemporalWindow {
+            start: Some(Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap()),
+            end: Some(Utc.with_ymd_and_hms(2026, 4, 30, 23, 59, 59).unwrap()),
+            matched_phrase: Some("April 2026".to_string()),
+        };
+
+        // Test exact match
+        let exact_time = Utc.with_ymd_and_hms(2026, 4, 15, 12, 0, 0).unwrap();
+        let score = temporal_score(Some(exact_time), None, exact_time, Some(&window), anchor);
+        assert_eq!(score, 1.0);
+
+        // Test slightly outside window (2 days after window end)
+        let just_outside = Utc.with_ymd_and_hms(2026, 5, 2, 23, 59, 59).unwrap();
+        let score = temporal_score(
+            Some(just_outside),
+            None,
+            just_outside,
+            Some(&window),
+            anchor,
+        );
+        assert!(score < 0.9 && score > 0.5);
+
+        // Test far outside window
+        let far_outside = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let score = temporal_score(Some(far_outside), None, far_outside, Some(&window), anchor);
+        assert!(score < 0.3);
+
+        // Test range that spans the window
+        let range_across = (
+            Utc.with_ymd_and_hms(2026, 3, 15, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 5, 15, 0, 0, 0).unwrap(),
+        );
+        let score = temporal_score(
+            Some(range_across.0),
+            Some(range_across.1),
+            range_across.0,
+            Some(&window),
+            anchor,
+        );
+        assert_eq!(score, 1.0);
+
+        // Test events equidistant (7 days) before and after the window
+        let before = Utc.with_ymd_and_hms(2026, 3, 25, 0, 0, 0).unwrap();
+        let after = Utc.with_ymd_and_hms(2026, 5, 7, 23, 59, 59).unwrap();
+
+        let score_before = temporal_score(Some(before), None, before, Some(&window), anchor);
+        let score_after = temporal_score(Some(after), None, after, Some(&window), anchor);
+
+        // Same distance from window, should have similar scores
+        assert!((score_before - score_after).abs() < 0.1);
     }
 }

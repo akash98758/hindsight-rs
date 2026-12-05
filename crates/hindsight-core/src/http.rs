@@ -5,10 +5,13 @@
 //! consolidate, stats, entities, graph, mental models, and export/import.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+use uuid::Uuid;
 
 /// Hard cap on a request body. The engine stores text; nothing legitimate
 /// approaches this, and it stops a single connection from allocating without
@@ -18,6 +21,8 @@ const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Per-connection socket read/write timeout (mitigates slow-loris).
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default number of connections handled concurrently.
+const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -28,24 +33,112 @@ use crate::types::{
     BankExport, Disposition, MemoryKind, RecallBudget, RecallRequest, ReflectRequest, RetainItem,
 };
 
-/// Starts the blocking REST API server. Each connection is handled on its own
-/// thread behind a shared engine mutex.
+/// Runtime configuration for the REST server.
+///
+/// `token` enables `Authorization: Bearer ...` checks. `cors_origin` is only
+/// emitted when explicitly configured; the server no longer sends a wildcard
+/// CORS header by default.
+#[derive(Debug, Clone)]
+pub struct HttpConfig {
+    pub token: Option<String>,
+    pub cors_origin: Option<String>,
+    pub max_connections: usize,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl HttpConfig {
+    pub fn from_env() -> Self {
+        let token = std::env::var("HINDSIGHT_HTTP_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let cors_origin = std::env::var("HINDSIGHT_CORS_ORIGIN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let max_connections = std::env::var("HINDSIGHT_HTTP_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+            .clamp(1, 1024);
+        Self {
+            token,
+            cors_origin,
+            max_connections,
+        }
+    }
+}
+
+/// Starts the blocking REST API server with environment-derived security
+/// settings. Each connection is handled on its own thread behind a shared
+/// engine mutex, with a bounded number of concurrent connections.
 pub fn serve(engine: HindsightEngine, host: &str, port: u16) -> Result<()> {
+    serve_with_config(engine, host, port, HttpConfig::from_env())
+}
+
+/// Starts the blocking REST API server with explicit configuration.
+pub fn serve_with_config(
+    engine: HindsightEngine,
+    host: &str,
+    port: u16,
+    mut config: HttpConfig,
+) -> Result<()> {
     let listener = TcpListener::bind((host, port))?;
     let addr = listener
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| format!("{host}:{port}"));
     eprintln!("hindsight-rs REST API listening on http://{addr}");
+    if config.token.is_none() && !is_loopback_host(host) {
+        let token = Uuid::new_v4().to_string();
+        eprintln!(
+            "warning: REST server is bound to {host} without HINDSIGHT_HTTP_TOKEN; \
+             generated a bearer token for this run: {token}"
+        );
+        config.token = Some(token);
+    }
 
     let shared = Arc::new(Mutex::new(engine));
+    let limiter = Arc::new(ConnectionLimiter::new(config.max_connections));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                let Some(permit) = ConnectionPermit::try_new(Arc::clone(&limiter)) else {
+                    let _ = write_response(
+                        stream,
+                        503,
+                        &json!({"error": "server is at its connection limit"}),
+                        &config,
+                    );
+                    continue;
+                };
                 let engine = Arc::clone(&shared);
+                let config = config.clone();
                 std::thread::spawn(move || {
-                    if let Err(err) = handle_connection(stream, engine) {
-                        eprintln!("http request error: {err}");
+                    let _permit = permit;
+                    let panic_stream = stream.try_clone().ok();
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        handle_connection(stream, engine, &config)
+                    }));
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => eprintln!("http request error: {err}"),
+                        Err(_) => {
+                            eprintln!("http request handler panicked");
+                            if let Some(stream) = panic_stream {
+                                let _ = write_response(
+                                    stream,
+                                    500,
+                                    &json!({"error": "internal server error"}),
+                                    &config,
+                                );
+                            }
+                        }
                     }
                 });
             }
@@ -55,15 +148,67 @@ pub fn serve(engine: HindsightEngine, host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+struct ConnectionLimiter {
+    active: Mutex<usize>,
+    available: Condvar,
+    max: usize,
+}
+
+impl ConnectionLimiter {
+    fn new(max: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            available: Condvar::new(),
+            max,
+        }
+    }
+
+    fn release(&self) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.available.notify_one();
+    }
+}
+
+struct ConnectionPermit {
+    limiter: Arc<ConnectionLimiter>,
+}
+
+impl ConnectionPermit {
+    fn try_new(limiter: Arc<ConnectionLimiter>) -> Option<Self> {
+        let mut active = limiter.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *active >= limiter.max {
+            return None;
+        }
+        *active += 1;
+        drop(active);
+        Some(Self { limiter })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.limiter.release();
+    }
+}
+
 fn handle_connection(
     stream: TcpStream,
     engine: Arc<Mutex<HindsightEngine>>,
+    config: &HttpConfig,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    let request_line = read_bounded_line(&mut reader, 16 * 1024)?;
+    if request_line.is_empty() {
         return Ok(());
     }
 
@@ -71,59 +216,261 @@ fn handle_connection(
     let method = parts.next().unwrap_or("").to_string();
     let raw_path = parts.next().unwrap_or("/").to_string();
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut header_bytes = request_line.len();
+    let mut headers: HashMap<String, String> = HashMap::new();
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if line == "\r\n" || line == "\n" {
+        let line = read_bounded_line(&mut reader, 16 * 1024)?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
         }
         header_bytes += line.len();
         if header_bytes > MAX_HEADER_BYTES {
-            return write_response(stream, 400, &json!({"error": "request headers too large"}));
+            return write_response(
+                stream,
+                400,
+                &json!({"error": "request headers too large"}),
+                config,
+            );
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            content_length = value.trim().parse().unwrap_or(0);
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "content-length" {
+                match value.parse::<usize>() {
+                    Ok(n) => content_length = Some(n),
+                    Err(_) => {
+                        return write_response(
+                            stream,
+                            400,
+                            &json!({"error": "invalid Content-Length"}),
+                            config,
+                        );
+                    }
+                }
+            }
+            headers.insert(name, value);
         }
     }
 
+    if method == "OPTIONS" {
+        return write_response(stream, 204, &Value::Null, config);
+    }
+
+    // `/health` is deliberately unauthenticated so process supervisors and
+    // load balancers can probe liveness without a credential.
+    let public_path = raw_path.split('?').next() == Some("/health");
+    if !public_path && !authorized(&headers, config) {
+        return write_response(
+            stream,
+            401,
+            &json!({"error": "missing or invalid bearer token"}),
+            config,
+        );
+    }
+
+    let chunked = headers.get("transfer-encoding").is_some_and(|v| {
+        v.split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+    });
+    if chunked && content_length.is_some() {
+        return write_response(
+            stream,
+            400,
+            &json!({"error": "Content-Length and Transfer-Encoding are mutually exclusive"}),
+            config,
+        );
+    }
+
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_BODY_BYTES {
         return write_response(
             stream,
             413,
             &json!({"error": "request body exceeds limit", "max_bytes": MAX_BODY_BYTES}),
+            config,
         );
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
+    let has_body = chunked || content_length > 0;
+    if has_body
+        && !headers.get("content-type").is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        return write_response(
+            stream,
+            415,
+            &json!({"error": "Content-Type must be application/json"}),
+            config,
+        );
     }
+
+    let body = if chunked {
+        match read_chunked_body(&mut reader) {
+            Ok(body) => body,
+            Err(BodyReadError::TooLarge) => {
+                return write_response(
+                    stream,
+                    413,
+                    &json!({"error": "request body exceeds limit", "max_bytes": MAX_BODY_BYTES}),
+                    config,
+                );
+            }
+            Err(BodyReadError::Malformed(message)) => {
+                return write_response(stream, 400, &json!({"error": message}), config);
+            }
+            Err(BodyReadError::Io(err)) => return Err(err),
+        }
+    } else {
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body)?;
+        }
+        body
+    };
 
     let (status, payload) = {
         let guard = engine.lock().unwrap_or_else(|e| e.into_inner());
         dispatch(&guard, &method, &raw_path, &body)
     };
-    write_response(stream, status, &payload)
+    write_response(stream, status, &payload, config)
 }
 
-fn write_response(mut stream: TcpStream, status: u16, payload: &Value) -> std::io::Result<()> {
+fn authorized(headers: &HashMap<String, String>, config: &HttpConfig) -> bool {
+    let Some(expected) = config.token.as_deref() else {
+        return true;
+    };
+    headers
+        .get("authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|presented| constant_time_eq(presented.as_bytes(), expected.as_bytes()))
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+enum BodyReadError {
+    Io(std::io::Error),
+    TooLarge,
+    Malformed(&'static str),
+}
+
+impl From<std::io::Error> for BodyReadError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        if reader.read(&mut byte)? == 0 {
+            break;
+        }
+        out.push(byte[0]);
+        if out.len() > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "line too long",
+            ));
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "line is not valid UTF-8")
+    })
+}
+
+fn read_chunked_body(
+    reader: &mut BufReader<TcpStream>,
+) -> std::result::Result<Vec<u8>, BodyReadError> {
+    let mut body = Vec::new();
+    loop {
+        let line = read_bounded_line(reader, 128)?;
+        if line.is_empty() {
+            return Err(BodyReadError::Malformed("truncated chunk size"));
+        }
+        let size_text = line.trim().split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| BodyReadError::Malformed("invalid chunk size"))?;
+        if size == 0 {
+            // Consume optional trailers until the blank line, with a cap so a
+            // peer cannot keep the connection open with endless headers.
+            let mut trailer_bytes = 0usize;
+            loop {
+                let trailer = read_bounded_line(reader, 8 * 1024)?;
+                if trailer.is_empty() {
+                    break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                if trailer_bytes > 8 * 1024 {
+                    return Err(BodyReadError::Malformed("chunk trailers too large"));
+                }
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        if body.len().saturating_add(size) > MAX_BODY_BYTES {
+            return Err(BodyReadError::TooLarge);
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(BodyReadError::Malformed("chunk is not terminated by CRLF"));
+        }
+    }
+    Ok(body)
+}
+
+fn write_response(
+    mut stream: TcpStream,
+    status: u16,
+    payload: &Value,
+    config: &HttpConfig,
+) -> std::io::Result<()> {
+    let cors = config
+        .cors_origin
+        .as_deref()
+        .map(|origin| {
+            format!(
+                "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            )
+        })
+        .unwrap_or_default();
     if status == 204 {
-        stream.write_all(
-            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        )?;
+        let header = format!(
+            "HTTP/1.1 204 No Content\r\n{cors}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(header.as_bytes())?;
         return stream.flush();
     }
 
     let body = serde_json::to_vec(payload)
         .unwrap_or_else(|_| b"{\"error\":\"serialization failed\"}".to_vec());
     let header = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{cors}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         reason_phrase(status),
         body.len()
     );
@@ -138,10 +485,15 @@ fn reason_phrase(status: u16) -> &'static str {
         201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
-        413 => "Payload Too Large",
         405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }
@@ -223,6 +575,10 @@ fn route(
             "recall" => recall(engine, segs[1], body),
             "reflect" => reflect(engine, segs[1], body),
             "consolidate" => Ok((200, serde_json::to_value(engine.consolidate(segs[1])?)?)),
+            "reindex" => Ok((
+                200,
+                json!({"reindexed": engine.reindex(Some(segs[1]), 256)?}),
+            )),
             "models" => create_model(engine, segs[1], body),
             _ => Ok(not_found(method, segs)),
         },
@@ -533,5 +889,32 @@ mod tests {
         let q = parse_query("limit=10&depth=3");
         assert_eq!(q.get("limit").map(String::as_str), Some("10"));
         assert_eq!(q.get("depth").map(String::as_str), Some("3"));
+    }
+
+    #[test]
+    fn auth_requires_an_exact_bearer_token() {
+        let config = HttpConfig {
+            token: Some("secret".to_string()),
+            cors_origin: None,
+            max_connections: 4,
+        };
+        let mut headers = HashMap::new();
+        assert!(!authorized(&headers, &config));
+
+        headers.insert("authorization".to_string(), "Bearer wrong".to_string());
+        assert!(!authorized(&headers, &config));
+
+        headers.insert("authorization".to_string(), "Bearer secret".to_string());
+        assert!(authorized(&headers, &config));
+    }
+
+    #[test]
+    fn auth_is_disabled_without_a_configured_token() {
+        let config = HttpConfig {
+            token: None,
+            cors_origin: None,
+            max_connections: 4,
+        };
+        assert!(authorized(&HashMap::new(), &config));
     }
 }

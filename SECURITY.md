@@ -20,11 +20,18 @@ disclosure once a fix is available.
 
 `hindsight-rs` is a local-first, single-process engine. By default:
 
-- The REST server binds to `127.0.0.1` and has **no authentication**.
+- The REST server binds to `127.0.0.1` by default. It has **no authentication
+  unless `HINDSIGHT_HTTP_TOKEN` is set**; when set, requests except `/health`
+  require `Authorization: Bearer <token>`. If bound to a non-loopback host with
+  no token configured, the server generates a per-run token and prints it.
+- CORS headers are disabled unless `HINDSIGHT_CORS_ORIGIN` is set to one exact
+  origin. The server never sends a wildcard CORS header.
+- `HINDSIGHT_HTTP_MAX_CONNECTIONS` (default `64`) bounds concurrent connections.
 - The MCP server communicates over stdio and has no network listener.
 - The SQLite database is a local file with no encryption at rest.
 - Provider credentials are read only from `HINDSIGHT_*` environment variables;
   a generic `OPENAI_API_KEY` is not used implicitly.
 
-Do not expose the REST or MCP endpoints to untrusted networks without adding
-authentication and transport security in front of them.
+Do not expose the REST server to untrusted networks without transport security
+(TLS/reverse proxy) and a token. MCP stdio should only be launched by a trusted
+client process.

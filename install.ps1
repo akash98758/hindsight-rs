@@ -13,7 +13,10 @@ function Get-TargetTriple {
     $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     switch ($arch) {
         "X64" { return "x86_64-pc-windows-msvc" }
-        "Arm64" { return "aarch64-pc-windows-msvc" }
+        "Arm64" {
+            Write-Warning "No native Windows ARM64 archive is published; installing the x86_64 build (runs under Windows emulation)."
+            return "x86_64-pc-windows-msvc"
+        }
         default { throw "Unsupported Windows architecture: $arch" }
     }
 }
@@ -42,22 +45,17 @@ try {
     Write-Host "[hindsight-rs-install] Downloading hindsight-rs $tag ($target)..."
     Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $archivePath -UseBasicParsing
 
-    try {
-        Invoke-WebRequest -Uri "$baseUrl/checksums.txt" -OutFile $checksumsPath -UseBasicParsing
-        $matchLine = Get-Content $checksumsPath | Where-Object { $_ -match "\s$([regex]::Escape($archive))$" } | Select-Object -First 1
-        if ($matchLine) {
-            $expected = ($matchLine -split "\s+")[0].ToLowerInvariant()
-            $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($expected -ne $actual) {
-                throw "Checksum mismatch for $archive (expected $expected, got $actual)"
-            }
-            Write-Host "[hindsight-rs-install] Verified SHA256 checksum."
-        }
-    } catch {
-        if ($_.Exception.Message -like "Checksum mismatch*") {
-            throw
-        }
+    Invoke-WebRequest -Uri "$baseUrl/checksums.txt" -OutFile $checksumsPath -UseBasicParsing
+    $matchLine = Get-Content $checksumsPath | Where-Object { $_ -match "\s$([regex]::Escape($archive))$" } | Select-Object -First 1
+    if (-not $matchLine) {
+        throw "No checksum entry for $archive in checksums.txt; refusing to install an unverified binary."
     }
+    $expected = ($matchLine -split "\s+")[0].ToLowerInvariant()
+    $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($expected -ne $actual) {
+        throw "Checksum mismatch for $archive (expected $expected, got $actual)"
+    }
+    Write-Host "[hindsight-rs-install] Verified SHA256 checksum."
 
     $extractDir = Join-Path $tmpDir "extract"
     Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force

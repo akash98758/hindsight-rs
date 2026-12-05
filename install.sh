@@ -90,17 +90,16 @@ main() {
     log "Downloading ${BIN_NAME} ${tag} (${target})..."
     curl -fsSL "${base_dl}/${archive}" -o "$archive_path"
 
-    if curl -fsSL "${base_dl}/checksums.txt" -o "$checksums_path" 2>/dev/null; then
-        expected="$(grep " ${archive}\$" "$checksums_path" | awk '{print $1}' | head -n 1 || true)"
-        if [ -n "$expected" ]; then
-            if actual="$(sha256_file "$archive_path")"; then
-                if [ "$expected" != "$actual" ]; then
-                    err "checksum mismatch for ${archive}: expected ${expected}, got ${actual}"
-                fi
-                log "Verified SHA256 checksum."
-            fi
-        fi
+    curl -fsSL "${base_dl}/checksums.txt" -o "$checksums_path" \
+        || err "could not download checksums.txt; refusing to install an unverified binary"
+    expected="$(grep " ${archive}\$" "$checksums_path" | awk '{print $1}' | head -n 1 || true)"
+    [ -n "$expected" ] || err "no checksum entry for ${archive}; refusing to install an unverified binary"
+    actual="$(sha256_file "$archive_path")" \
+        || err "no SHA256 tool available (install sha256sum or shasum); refusing to install an unverified binary"
+    if [ "$expected" != "$actual" ]; then
+        err "checksum mismatch for ${archive}: expected ${expected}, got ${actual}"
     fi
+    log "Verified SHA256 checksum."
 
     tar -xzf "$archive_path" -C "$tmp_dir"
     mkdir -p "$INSTALL_DIR"

@@ -87,6 +87,11 @@ enum Commands {
         #[arg(long, default_value_t = 2)]
         depth: usize,
     },
+    /// Re-embed every memory in the selected bank with the configured embedder
+    Reindex {
+        #[arg(long, default_value_t = 256)]
+        batch_size: usize,
+    },
     /// Show memory bank counts and statistics
     Stats,
     /// Export a memory bank to JSON
@@ -389,7 +394,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     res.memories_created, res.bank_id, res.entities_linked, res.links_created
                 );
                 for f in &res.facts {
-                    println!("  - [{} | {}] {}", &f.id[..8], f.kind, f.content);
+                    println!(
+                        "  - [{} | {}] {}",
+                        f.id.get(..8).unwrap_or(&f.id),
+                        f.kind,
+                        f.content
+                    );
                 }
                 if let Some(c) = &consolidation {
                     println!(
@@ -634,9 +644,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         src.name,
                         rel,
                         tgt.name,
-                        &mem_id[..8]
+                        mem_id.get(..8).unwrap_or(&mem_id)
                     );
                 }
+            }
+        }
+
+        Commands::Reindex { batch_size } => {
+            let updated = engine.reindex(Some(&cli.bank), batch_size)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"bank_id": cli.bank, "reindexed": updated})
+                );
+            } else {
+                println!("Re-embedded {updated} memories in bank '{}'.", cli.bank);
             }
         }
 
